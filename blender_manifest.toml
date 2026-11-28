@@ -10,4 +10,4 @@ license = ["SPDX:GPL-3.0-or-later"]
 tags = ["Lighting", "Animation", "3D View"]
 
 [permissions]
-files = "Load chosen textures and read or write JSON environment presets"
+files = "Read worlds, client assets, OBJ, textures and JSON presets"

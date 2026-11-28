@@ -627,6 +627,10 @@ def fog_setup(scene, sky):
 
 def sync(scene):
     if not hasattr(scene,'mc_env'): return
+    # Native world textures share the existing biome resolver even when the
+    # sky/environment has not been created. Six cached colors, not a mesh scan.
+    from .world_import import sync_native_tints
+    sync_native_tints(scene)
     if not scene.mc_env.enabled: return
     ptr=scene.as_pointer()
     if ptr in _BUSY: return

@@ -1,0 +1,255 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Blender-independent, read-only Java Anvil/NBT reader. No third-party modules.
+
+Bounds are inclusive Minecraft XYZ. Sections are decoded on demand and kept in
+an LRU cache; a huge save does not imply a huge allocation.
+"""
+from collections import OrderedDict
+from pathlib import Path
+import gzip
+import os
+import struct
+import sys
+import zlib
+
+
+class WorldError(ValueError):
+    pass
+
+
+MAX_NBT = 32 * 1024 * 1024
+
+
+class NBT:
+    def __init__(self, data):
+        if len(data) > MAX_NBT:
+            raise WorldError('NBT exceeds the 32 MiB safety limit')
+        self.data = memoryview(data)
+        self.pos = 0
+
+    def take(self, count):
+        if count < 0 or self.pos + count > len(self.data):
+            raise WorldError('Truncated NBT data')
+        value = self.data[self.pos:self.pos + count]
+        self.pos += count
+        return value
+
+    def number(self, fmt):
+        return struct.unpack('>' + fmt, self.take(struct.calcsize('>' + fmt)))[0]
+
+    def text(self):
+        return bytes(self.take(self.number('H'))).decode('utf-8', errors='replace')
+
+    def payload(self, tag, depth=0):
+        if depth > 64:
+            raise WorldError('NBT nesting limit exceeded')
+        if tag in (1, 2, 3, 4, 5, 6):
+            return self.number({1:'b', 2:'h', 3:'i', 4:'q', 5:'f', 6:'d'}[tag])
+        if tag == 8:
+            return self.text()
+        if tag in (7, 11, 12):
+            count = self.number('i')
+            width = {7:1, 11:4, 12:8}[tag]
+            raw = self.take(count * width)
+            if tag == 7:
+                return bytes(raw)
+            return [v[0] for v in struct.iter_unpack('>i' if tag == 11 else '>q', raw)]
+        if tag == 9:
+            kind, count = self.number('B'), self.number('i')
+            if not 0 <= count <= min(MAX_NBT, len(self.data)) or (kind == 0 and count):
+                raise WorldError('Invalid NBT list length/type')
+            return [self.payload(kind, depth + 1) for _ in range(count)]
+        if tag == 10:
+            result = {}
+            while True:
+                kind = self.number('B')
+                if kind == 0:
+                    return result
+                name = self.text()
+                result[name] = self.payload(kind, depth + 1)
+        raise WorldError('Unsupported NBT tag: %s' % tag)
+
+    def root(self):
+        if self.number('B') != 10:
+            raise WorldError('NBT root must be a compound')
+        self.text()
+        return self.payload(10)
+
+
+def decompress(data, kind):
+    if kind == 3:
+        if len(data) > MAX_NBT:
+            raise WorldError('Uncompressed chunk exceeds safety limit')
+        return data
+    if kind not in (1, 2):
+        raise WorldError('Unsupported chunk compression %s (LZ4 is not yet supported)' % kind)
+    dec = zlib.decompressobj(31 if kind == 1 else 15)
+    result = dec.decompress(data, MAX_NBT + 1)
+    if len(result) > MAX_NBT or dec.unconsumed_tail:
+        raise WorldError('Decompressed chunk exceeds 32 MiB safety limit')
+    if not dec.eof:
+        raise WorldError('Incomplete compressed chunk')
+    return result
+
+
+def read_level(path):
+    data = Path(path).read_bytes()
+    root = NBT(decompress(data, 1) if data[:2] == b'\x1f\x8b' else data).root()
+    return root.get('Data', root)
+
+
+def minecraft_home():
+    if sys.platform == 'win32':
+        return Path(os.environ.get('APPDATA', str(Path.home() / 'AppData/Roaming'))) / '.minecraft'
+    if sys.platform == 'darwin':
+        return Path.home() / 'Library/Application Support/minecraft'
+    return Path.home() / '.minecraft'
+
+
+def list_worlds(saves):
+    folder = Path(saves).expanduser()
+    if not folder.is_dir():
+        return []
+    worlds = []
+    for path in sorted(folder.iterdir(), key=lambda p:p.name.lower()):
+        if not path.is_dir() or not (path / 'level.dat').is_file():
+            continue
+        try:
+            info = read_level(path / 'level.dat')
+            label = str(info.get('LevelName', path.name))
+            error = ''
+        except (OSError, ValueError, zlib.error) as exc:
+            label, error = path.name, str(exc)
+        worlds.append((str(path), label, error))
+    return worlds
+
+
+def state_key(entry):
+    return (entry.get('Name', 'minecraft:air'), tuple(sorted(entry.get('Properties', {}).items())))
+
+
+AIR = ('minecraft:air', ())
+AIR_NAMES = {'minecraft:air', 'minecraft:cave_air', 'minecraft:void_air', 'minecraft:structure_void'}
+
+
+def unpack_indices(data, size, count=4096, padded=True):
+    if size < 1:
+        raise WorldError('Empty block palette')
+    if size == 1:
+        return [0] * count
+    bits = max(4, (size - 1).bit_length())
+    mask, per = (1 << bits) - 1, 64 // bits
+    needed = (count + per - 1) // per if padded else (count * bits + 63) // 64
+    if len(data) != needed:
+        raise WorldError('Invalid block-state array length: %s; expected %s' % (len(data), needed))
+    longs = [value & ((1 << 64) - 1) for value in data]
+    result = []
+    for i in range(count):
+        if padded:
+            value = (longs[i // per] >> ((i % per) * bits)) & mask
+        else:
+            word, shift = divmod(i * bits, 64)
+            value = longs[word] >> shift
+            if shift + bits > 64:
+                value |= longs[word + 1] << (64 - shift)
+            value &= mask
+        if value >= size:
+            raise WorldError('Block palette index outside palette')
+        result.append(value)
+    return result
+
+
+class WorldReader:
+    DIMENSIONS = {'OVERWORLD':'region', 'NETHER':'DIM-1/region', 'END':'DIM1/region'}
+
+    def __init__(self, folder, dimension='OVERWORLD', cache_size=48):
+        self.folder = Path(folder)
+        if (self.folder / 'db').is_dir():
+            raise WorldError('Bedrock/LevelDB is not supported. Select a Java Edition save.')
+        if not (self.folder / 'level.dat').is_file():
+            raise WorldError('Select a Java world folder containing level.dat')
+        self.info = read_level(self.folder / 'level.dat')
+        self.region = self.folder / self.DIMENSIONS[dimension]
+        if not self.region.is_dir():
+            raise WorldError('Selected dimension has no region folder')
+        self.cache_size = cache_size
+        self.cache = OrderedDict()
+        self.chunks_read = 0
+
+    def chunk(self, cx, cz):
+        key = (cx, cz)
+        if key in self.cache:
+            self.cache.move_to_end(key)
+            return self.cache[key]
+        path = self.region / ('r.%d.%d.mca' % (cx // 32, cz // 32))
+        sections = {}
+        if path.is_file():
+            with path.open('rb') as handle:
+                handle.seek(4 * ((cx % 32) + (cz % 32) * 32))
+                entry = handle.read(4)
+                if len(entry) != 4:
+                    raise WorldError('Truncated region header: ' + path.name)
+                offset, sectors = int.from_bytes(entry[:3], 'big'), entry[3]
+                if offset:
+                    if offset < 2 or not sectors:
+                        raise WorldError('Invalid region sector location')
+                    handle.seek(offset * 4096)
+                    header = handle.read(5)
+                    if len(header) != 5:
+                        raise WorldError('Truncated chunk header')
+                    length, kind = struct.unpack('>IB', header)
+                    if not 1 <= length <= sectors * 4096 - 4:
+                        raise WorldError('Invalid chunk payload length')
+                    if kind & 128:
+                        external = self.region / ('c.%d.%d.mcc' % (cx, cz))
+                        if external.stat().st_size > MAX_NBT:
+                            raise WorldError('External chunk exceeds safety limit')
+                        raw = external.read_bytes()
+                        kind &= 127
+                    else:
+                        raw = handle.read(length - 1)
+                        if len(raw) != length - 1:
+                            raise WorldError('Truncated chunk payload')
+                    root = NBT(decompress(raw, kind)).root()
+                    version = root.get('DataVersion', 0)
+                    chunk = root.get('Level', root)
+                    if version < 1451:
+                        raise WorldError('Pre-1.13 numeric block IDs are not supported yet')
+                    status = chunk.get('Status', 'full').split(':')[-1]
+                    if status not in ('full', 'fullchunk', 'postprocessed'):
+                        chunk = {}
+                    for section in chunk.get('sections', chunk.get('Sections', [])):
+                        source = section.get('block_states', section)
+                        palette = source.get('palette', source.get('Palette'))
+                        if not palette:
+                            continue
+                        states = tuple(state_key(item) for item in palette)
+                        indices = unpack_indices(source.get('data', source.get('BlockStates', [])), len(states), padded=version >= 2529)
+                        sections[section['Y']] = (states, indices)
+                    self.chunks_read += 1
+        self.cache[key] = sections
+        if len(self.cache) > self.cache_size:
+            self.cache.popitem(last=False)
+        return sections
+
+    def block(self, x, y, z):
+        section = self.chunk(x // 16, z // 16).get(y // 16)
+        if section is None:
+            return AIR
+        states, indices = section
+        return states[indices[(y % 16) * 256 + (z % 16) * 16 + x % 16]]
+
+    def blocks(self, cx, cz, bounds):
+        x0, y0, z0, x1, y1, z1 = bounds
+        for sy, (states, indices) in self.chunk(cx, cz).items():
+            if sy * 16 > y1 or sy * 16 + 15 < y0:
+                continue
+            if all(s[0] in AIR_NAMES for s in states):
+                continue
+            for y in range(max(y0, sy * 16), min(y1, sy * 16 + 15) + 1):
+                for z in range(max(z0, cz * 16), min(z1, cz * 16 + 15) + 1):
+                    base = (y % 16) * 256 + (z % 16) * 16
+                    for x in range(max(x0, cx * 16), min(x1, cx * 16 + 15) + 1):
+                        state = states[indices[base + x % 16]]
+                        if state[0] not in AIR_NAMES:
+                            yield (x, y, z), state

@@ -360,6 +360,11 @@ def bind(scene, objects):
         for index, slot in enumerate(obj.material_slots):
             old = slot.material
             if not old: continue
+            # Native imports have their own shared, scene-driven tint stage.
+            # Do not stack an OBJ/MCprep correction over that stage.
+            if old.get('mcenv_native'):
+                counts['skipped'] += 1
+                continue
             pointer=old.as_pointer()
             if pointer not in classified: classified[pointer]=classify(old)
             kind = classified[pointer]
