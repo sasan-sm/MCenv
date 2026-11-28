@@ -1,0 +1,111 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+import importlib.util
+from pathlib import Path
+import struct
+import sys
+import tempfile
+import unittest
+import zlib
+
+sys.path.insert(0,str(Path(__file__).parent))
+from fixtures import create_world, create_resources, pack_indices, nbt
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def load(name):
+    spec = importlib.util.spec_from_file_location(name,ROOT/(name+'.py'))
+    module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+    return module
+
+
+d = load('world_data')
+m = load('world_models')
+
+
+class DataTests(unittest.TestCase):
+    def test_all_nbt_types(self):
+        root = {'byte':(1,-4),'short':(2,-300),'int':(3,1234),'long':(4,-123456789),
+                'float':(5,.5),'double':(6,.25),'bytes':(7,b'abc'), 'name':(8,'دنیای آزمایش'),
+                'ints':(11,[-3,4]),'longs':(12,[-5,6]),'list':(9,(8,['one','two'])),
+                'compound':(10,{'ok':(1,1)})}
+        actual=d.NBT(nbt(root)).root()
+        self.assertEqual(actual['name'],'دنیای آزمایش')
+        self.assertEqual(actual['longs'],[-5,6]); self.assertEqual(actual['compound'],{'ok':1})
+        self.assertEqual(actual['list'],['one','two']); self.assertEqual(actual['float'],.5)
+
+    def test_invalid_nbt(self):
+        for data in (b'',b'\x0a\x00\x00\x03',b'\x01\x00\x00'):
+            with self.assertRaises(d.WorldError): d.NBT(data).root()
+
+    def test_palette_packed_signed_and_boundary(self):
+        for size in (2,16,17,33,129,257):
+            expected=[i%size for i in range(4096)]
+            for padded in (False,True):
+                values=pack_indices(expected,size,padded)
+                self.assertEqual(d.unpack_indices(values,size,padded=padded),expected)
+        self.assertEqual(d.unpack_indices([],1),[0]*4096)
+
+    def test_bad_palette(self):
+        with self.assertRaises(d.WorldError): d.unpack_indices([],3)
+        with self.assertRaises(d.WorldError): d.unpack_indices([15]*256,2)
+        with self.assertRaises(d.WorldError): d.unpack_indices([],0)
+
+    def test_java_schemas_compression_and_negative_coords(self):
+        blocks={(-1,-1,-1):'minecraft:stone',(0,0,0):'minecraft:stone',(16,17,32):'minecraft:grass_block'}
+        for version in (1519,2230,2586,2730,2865,3465,3955):
+            for kind in (1,2,3):
+                with tempfile.TemporaryDirectory() as temp:
+                    folder=create_world(temp,blocks,version,kind)
+                    world=d.WorldReader(folder)
+                    for pos,name in blocks.items(): self.assertEqual(world.block(*pos)[0],name)
+                    self.assertEqual(world.block(1,0,0),d.AIR)
+                    self.assertEqual(world.block(500,0,500),d.AIR)
+                    self.assertEqual(len(d.list_worlds(Path(temp).parent))>=1,True)
+
+    def test_external_chunks(self):
+        with tempfile.TemporaryDirectory() as temp:
+            world=d.WorldReader(create_world(temp,{(-33,0,31):'minecraft:stone'},external=True))
+            self.assertEqual(world.block(-33,0,31)[0],'minecraft:stone')
+
+    def test_bounds_and_cache(self):
+        with tempfile.TemporaryDirectory() as temp:
+            reader=d.WorldReader(create_world(temp,{(0,0,0):'minecraft:stone',(1,0,0):'minecraft:stone'}),cache_size=2)
+            self.assertEqual(len(list(reader.blocks(0,0,(1,0,0,1,0,0)))),1)
+            for x in range(20): reader.chunk(x,0)
+            self.assertLessEqual(len(reader.cache),2)
+
+    def test_errors(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder=create_world(temp,{(0,0,0):'minecraft:stone'},version=1343)
+            with self.assertRaisesRegex(d.WorldError,'Pre-1.13'): d.WorldReader(folder).block(0,0,0)
+            (Path(temp)/'db').mkdir()
+            with self.assertRaisesRegex(d.WorldError,'Bedrock'): d.WorldReader(folder)
+        with self.assertRaisesRegex(d.WorldError,'compression'): d.decompress(b'',4)
+        with self.assertRaises(d.WorldError): d.decompress(zlib.compress(b'hello')[:-2],2)
+
+    def test_resources_inheritance_and_fallback(self):
+        with tempfile.TemporaryDirectory() as temp:
+            r=m.Resources(create_resources(Path(temp)/'resources.zip'))
+            stone=('minecraft:stone',())
+            self.assertEqual(len(r.faces(stone)),6); self.assertTrue(r.opaque(stone))
+            self.assertTrue(all(face[2]=='minecraft:block/stone' for face in r.faces(stone)))
+            grass=('minecraft:grass_block',())
+            self.assertTrue(all(face[4] for face in r.faces(grass)))
+            missing=('minecraft:unknown',())
+            self.assertEqual(len(r.faces(missing)),6); self.assertFalse(r.opaque(missing))
+            self.assertIn('minecraft:unknown',r.missing)
+            r.close()
+
+    def test_multipart_matching_and_coordinate_handedness(self):
+        self.assertTrue(m.Resources.matches({'OR':[{'axis':'x|y'},{'powered':'true'}]},{'axis':'y'}))
+        self.assertFalse(m.Resources.matches({'AND':[{'axis':'x'},{'powered':'true'}]},{'axis':'x'}))
+        self.assertEqual(m.blender_position((10,20,30),(1,2,3)),(9,-27,18))
+        for direction,points in m.FACE_VERTICES.items():
+            a,b,c=[m.blender_position(p) for p in points[:3]]
+            u=[b[i]-a[i] for i in range(3)]; v=[c[i]-b[i] for i in range(3)]
+            cross=(u[1]*v[2]-u[2]*v[1],u[2]*v[0]-u[0]*v[2],u[0]*v[1]-u[1]*v[0])
+            self.assertEqual(cross,m.blender_position(m.DIRECTIONS[direction]))
+        with self.assertRaises(ValueError): m.resource_path('../unsafe','textures')
+
+
+if __name__=='__main__': unittest.main(verbosity=2)
