@@ -9,12 +9,13 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'tests'))
-from fixtures import create_world
+from fixtures import create_world, create_resources
 package = types.ModuleType('mcenv_preview_test')
 package.__path__ = [str(ROOT)]
 sys.modules[package.__name__] = package
 p = importlib.import_module(package.__name__+'.preview_data')
 d = importlib.import_module(package.__name__+'.world_data')
+m = importlib.import_module(package.__name__+'.world_models')
 
 
 class PreviewTests(unittest.TestCase):
@@ -71,6 +72,33 @@ class PreviewTests(unittest.TestCase):
             self.assertEqual(len(f),7)
             self.assertEqual(len(c),7)
             self.assertTrue(clipped)
+
+    def test_textured_models_uv_and_culling(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            world = create_world(root/'world',{(0,0,0):'minecraft:stone',(1,0,0):'minecraft:stone'})
+            assets = m.Resources(create_resources(root/'assets.zip'))
+            try:
+                payloads = p.preview_chunk(d.WorldReader(world),0,0,(0,0,0),-64,319,100,assets)
+                verts,faces,records,clipped = next(v for v in payloads if v is not None)
+                self.assertEqual(len(faces),10)
+                self.assertEqual(len(verts),40)
+                self.assertFalse(clipped)
+                self.assertTrue(all(texture and len(uv)==4 and state[0]=='minecraft:stone'
+                                    for texture,state,tint,uv in records))
+            finally: assets.close()
+
+    def test_textured_face_budget_and_unknown_models(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            world = create_world(root/'world',{(0,0,0):'mod:unknown'})
+            assets = m.Resources(create_resources(root/'assets.zip'))
+            try:
+                payload = next(v for v in p.preview_chunk(d.WorldReader(world),0,0,(0,0,0),-64,319,3,assets) if v is not None)
+                self.assertEqual(len(payload[1]),3)
+                self.assertTrue(payload[3])
+                self.assertIn('mod:unknown',assets.missing)
+            finally: assets.close()
 
     def test_modern_dimension_layout(self):
         with tempfile.TemporaryDirectory() as t:
