@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Read-only, bounded voxel preview. Independent of Blender and game assets.
+"""Read-only, bounded voxel/model preview. Independent of Blender.
 
 This is original Python code, not a port/copy of Mine-imator's C++ renderer.
-Preview colors are approximate; the final importer uses the user's resources.
+Without resources colors are approximate; optional local assets provide models/UVs.
 """
 from math import floor
 from .world_data import AIR_NAMES
@@ -64,7 +64,7 @@ def chunk_order(x, z, radius):
                   key=lambda p:(p[0]-cx)**2 + (p[1]-cz)**2)
 
 
-def preview_chunk(reader, cx, cz, origin, low, high, face_limit):
+def preview_chunk(reader, cx, cz, origin, low, high, face_limit, resources=None):
     """Yield cooperatively every 256 cells, then one mesh payload.
 
     Interior lookup uses local arrays; adjacent chunks are read through the LRU.
@@ -84,22 +84,29 @@ def preview_chunk(reader, cx, cz, origin, low, high, face_limit):
                     state = indices[idx]
                     if not solid[state]: continue
                     x,y,z = cx*16+lx,sy*16+ly,cz*16+lz
-                    for direction, (dx,dy,dz) in DIRECTIONS.items():
+                    block = states[state]
+                    model_faces = (resources.faces(block) if resources else
+                                   [(points,None,None,direction,False)
+                                    for direction,points in FACE_VERTICES.items()])
+                    for points,uv,texture,direction,tint in model_faces:
+                        dx,dy,dz = DIRECTIONS.get(direction,(0,0,0))
                         nx,ny,nz = lx+dx,ly+dy,lz+dz
-                        if y+dy < low or y+dy > high:
+                        if direction is None or y+dy < low or y+dy > high:
                             visible = True
                         elif 0 <= nx < 16 and 0 <= ny < 16 and 0 <= nz < 16:
-                            visible = not solid[indices[ny*256+nz*16+nx]]
+                            neighbor = states[indices[ny*256+nz*16+nx]]
+                            visible = (not resources.opaque(neighbor) if resources else neighbor[0] in AIR_NAMES)
                         else:
-                            visible = reader.block(x+dx,y+dy,z+dz)[0] in AIR_NAMES
+                            neighbor = reader.block(x+dx,y+dy,z+dz)
+                            visible = (not resources.opaque(neighbor) if resources else neighbor[0] in AIR_NAMES)
                         if not visible: continue
                         if len(faces) >= face_limit:
                             yield (verts,faces,colors,True)
                             return
                         start = len(verts)
                         verts.extend(blender_position((x+v[0],y+v[1],z+v[2]),origin)
-                                     for v in FACE_VERTICES[direction])
+                                     for v in points)
                         faces.append(tuple(range(start,start+4)))
-                        colors.append(palette_colors[state])
+                        colors.append((texture,block,tint,uv) if resources else palette_colors[state])
                 yield None
     yield (verts,faces,colors,False)

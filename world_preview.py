@@ -4,7 +4,7 @@
 All save access is read-only. Preview meshes live in a separate scene and are
 never linked into the user's scene. Final import reuses world_import unchanged.
 """
-from math import radians
+from math import radians, floor
 from pathlib import Path
 import time
 import traceback
@@ -91,7 +91,8 @@ class MCENV_OT_world_browser(bpy.types.Operator):
         layout.prop(s,'dimension')
         layout.prop(s,'resources')
         layout.label(text='Matching installed client JAR is detected when possible.')
-        layout.label(text='Preview uses approximate colors; final import uses your JAR textures.')
+        layout.prop(s,'preview_textures')
+        layout.label(text='Local JAR: textured models. Without assets: colored cube preview.')
         layout.prop(s,'preview_radius')
         layout.label(text='Save and close Minecraft before opening the preview.', icon='INFO')
 
@@ -104,14 +105,37 @@ class MCENV_OT_world_browser(bpy.types.Operator):
         if self.use_manual and not s.folder.strip():
             self.report({'ERROR'}, 'Choose a world folder containing level.dat')
             return {'CANCELLED'}
-        try:
-            open_preview(context)
-            return {'FINISHED'}
-        except Exception as exc:
-            if _PREVIEW: _PREVIEW.close(False)
-            self.report({'ERROR'}, str(exc))
-            traceback.print_exc()
-            return {'CANCELLED'}
+        # Let the save chooser dispose its UI and mouse/Enter event first.
+        # Starting a window-bound modal inside a popup's execute is unreliable.
+        window, area = context.window, context.area
+        def launch():
+            try:
+                if window not in list(bpy.context.window_manager.windows): return None
+                with bpy.context.temp_override(window=window, area=area, region=region_for(area)):
+                    open_preview(bpy.context)
+            except Exception as exc:
+                if _PREVIEW: _PREVIEW.close(False)
+                show_error('Could not open world preview', exc, context_scene=window.scene)
+            return None
+        bpy.app.timers.register(launch, first_interval=.15)
+        return {'FINISHED'}
+
+
+def show_error(title, exc, context_scene=None):
+    """Keep a persistent traceback, not only a disappearing status-bar message."""
+    from .world_import import make_report
+    message = '%s: %s' % (title, exc)
+    make_report(message, [traceback.format_exc()])
+    if context_scene and hasattr(context_scene, 'mcenv_world'):
+        context_scene.mcenv_world.status = message
+    def draw(self, _context):
+        self.layout.label(text=message[:160], icon='ERROR')
+        self.layout.label(text='Full traceback: Text Editor > MCenv Import Report')
+    try:
+        bpy.context.window_manager.popup_menu(draw, title='MCenv world import', icon='ERROR')
+    except (RuntimeError, ReferenceError):
+        pass
+    traceback.print_exc()
 
 
 class PreviewSession:
@@ -135,6 +159,16 @@ class PreviewSession:
         self.truncated = False
         self.errors = []
         self.last_bounds = None
+        self.pump_callback = None
+        self.drag = None
+        self.handles = []
+        self.preview_failure = False
+        self.resources = None
+        self.images = []
+        self.material_cache = {}
+        self.missing_textures = set()
+        self.sidebar_attempts = 0
+        self.resource_warning = ''
 
     @property
     def s(self): return self.source.mcenv_world
@@ -149,9 +183,9 @@ class PreviewSession:
             raise WorldError('Unable to open preview window. Run Import World from a normal 3D View.')
         area = max(self.window.screen.areas,key=lambda a:a.width*a.height)
         area.type = 'VIEW_3D'
-        with bpy.context.temp_override(window=self.window,area=area,region=region_for(area)):
-            bpy.ops.screen.screen_full_area(use_hide_panels=False)
-        self.area = next(a for a in self.window.screen.areas if a.type == 'VIEW_3D')
+        # Avoid screen_full_area here: it invalidates area/region RNA during
+        # window creation on some Blender versions and window managers.
+        self.area = area
         self.scene = bpy.data.scenes.new('MCenv World Preview (temporary)')
         self.scene['mcenv_preview_scene'] = True
         self.window.scene = self.scene
@@ -162,8 +196,9 @@ class PreviewSession:
         space.overlay.show_text = False
         space.overlay.show_cursor = False
         space.overlay.show_axis_x = space.overlay.show_axis_y = False
+        self.configure_resources()
         space.shading.type = 'SOLID'
-        space.shading.color_type = 'MATERIAL'
+        space.shading.color_type = 'TEXTURE' if self.resources else 'MATERIAL'
         space.shading.light = 'STUDIO'
         space.shading.background_type = 'VIEWPORT'
         space.shading.background_color = (.035,.045,.065)
@@ -185,6 +220,31 @@ class PreviewSession:
         self.update_box()
         self.hud = bpy.types.SpaceView3D.draw_handler_add(self.draw_hud, (), 'WINDOW', 'POST_PIXEL')
         self.box_handler = bpy.types.SpaceView3D.draw_handler_add(self.draw_box, (), 'WINDOW', 'POST_VIEW')
+        self.pump_callback = self.pump
+        bpy.app.timers.register(self.pump_callback, first_interval=.05)
+
+    def configure_resources(self):
+        from .world_models import Resources
+        # A stale JAR path must not prevent the world browser from opening.
+        if self.s.resources and self.s.preview_textures:
+            try:
+                self.resources = Resources(bpy.path.abspath(self.s.resources))
+                from .world_import import sync_native_tints
+                sync_native_tints(self.source)
+            except Exception as exc:
+                self.resources = None
+                self.resource_warning = 'Resources: %s; using colored preview' % exc
+
+    def material(self, texture, state, tint):
+        # Reuse the original importer's resource/material pipeline, but own all
+        # preview datablocks. The source scene is only a tint-driver target.
+        from .world_import import ImportSession
+        from types import SimpleNamespace
+        adapter = SimpleNamespace(scene=self.source, resources=self.resources,
+                                  materials=self.materials, images=self.images,
+                                  material_cache=self.material_cache,
+                                  missing_textures=self.missing_textures)
+        return ImportSession.material(adapter,texture,state,tint)
 
     def start_loading(self):
         for obj in list(self.objects): bpy.data.objects.remove(obj, do_unlink=True)
@@ -195,6 +255,7 @@ class PreviewSession:
         self.loaded = self.faces = 0
         self.truncated = False
         self.errors.clear()
+        if self.resource_warning: self.errors.append(self.resource_warning)
         self.corner = None
         self.s.preview_selecting = False
         self.iterator = self.generate()
@@ -210,7 +271,7 @@ class PreviewSession:
                 self.truncated = True
                 break
             try:
-                for payload in preview_chunk(self.reader,cx,cz,self.origin,low,high,160000-self.faces):
+                for payload in preview_chunk(self.reader,cx,cz,self.origin,low,high,160000-self.faces,self.resources):
                     if payload is not None:
                         verts,faces,colors,clipped = payload
                         self.truncated |= clipped
@@ -218,8 +279,21 @@ class PreviewSession:
                             mesh = bpy.data.meshes.new('MCenv preview chunk')
                             self.meshes.append(mesh)
                             mesh.from_pydata(verts,[],faces)
-                            for mat in self.materials: mesh.materials.append(mat)
-                            mesh.polygons.foreach_set('material_index', colors)
+                            if self.resources:
+                                slots, indices, coords = {}, [], []
+                                for texture,state,tint,uv in colors:
+                                    mat = self.material(texture,state,tint)
+                                    if mat.name not in slots:
+                                        slots[mat.name] = len(slots)
+                                        mesh.materials.append(mat)
+                                    indices.append(slots[mat.name])
+                                    coords.extend(v for pair in uv for v in pair)
+                                mesh.polygons.foreach_set('material_index',indices)
+                                layer = mesh.uv_layers.new(name='UVMap')
+                                layer.data.foreach_set('uv',coords)
+                            else:
+                                for mat in self.materials: mesh.materials.append(mat)
+                                mesh.polygons.foreach_set('material_index', colors)
                             mesh.update()
                             obj = bpy.data.objects.new('Preview %d,%d' % (cx,cz),mesh)
                             self.objects.append(obj)
@@ -232,12 +306,80 @@ class PreviewSession:
             s.status = 'Preview %d/%d chunks | %d faces' % (self.loaded,len(coords),self.faces)
             yield
         suffix = ' | LIMIT: reduce radius / Y range' if self.truncated else ''
-        if self.errors: suffix += ' | %d unreadable chunks (see report)' % len(self.errors)
+        if self.errors: suffix += ' | %d warnings (see report)' % len(self.errors)
         if not self.faces: suffix += ' | No blocks here: change center / dimension / Y range'
+        if self.missing_textures: suffix += ' | %d missing textures' % len(self.missing_textures)
         s.status = 'Preview ready: %d faces%s' % (self.faces,suffix)
         if self.errors:
             from .world_import import make_report
             make_report('MCenv preview read errors',self.errors)
+
+    def pump(self):
+        """Run work independent of keyboard focus and window event delivery."""
+        if self.closed: return None
+        try:
+            if self.window not in list(self.wm.windows):
+                self.close(False)
+                return None
+            with bpy.context.temp_override(window=self.window, area=self.area,
+                                           region=region_for(self.area)):
+                # Panels are populated only after the new window's first draw.
+                if self.sidebar_attempts < 10:
+                    self.sidebar_attempts += 1
+                    sidebar = next((r for r in self.area.regions if r.type=='UI'),None)
+                    if sidebar and hasattr(sidebar,'active_panel_category'):
+                        try:
+                            sidebar.active_panel_category = 'MCenv'
+                            self.sidebar_attempts = 10
+                        except (RuntimeError, TypeError): pass
+                self.process_action()
+                if not self.closed: self.tick()
+        except Exception as exc:
+            # Bad data / GPU failure must not immediately destroy the chooser.
+            self.iterator = None
+            if not self.preview_failure:
+                self.preview_failure = True
+                show_error('Preview paused (adjust settings and Reload)', exc, self.source)
+        return None if self.closed else .03
+
+    def process_action(self):
+        action, self.action = self.action, ''
+        if action == 'CANCEL':
+            self.close(False)
+        elif action == 'IMPORT':
+            bounds = tuple(getattr(self.s,k) for k in _BOUND_KEYS)
+            spans = [bounds[i+3]-bounds[i]+1 for i in range(3)]
+            chunks = (self.s.max_x//16-self.s.min_x//16+1)*(self.s.max_z//16-self.s.min_z//16+1)
+            if min(spans) <= 0 or spans[0]*spans[1]*spans[2] > 4000000 or chunks > 4096:
+                self.s.status = 'Invalid/too large box: Min <= Max, <=4 million cells and <=4096 chunks.'
+            else:
+                self.close(True)
+        elif action in {'RELOAD','VIEW','SPAWN','PLAYER'}:
+            if action == 'VIEW':
+                v = self.area.spaces.active.region_3d.view_location
+                self.s.preview_x,self.s.preview_y,self.s.preview_z = picked_block(v,(0,0,0),self.origin)
+            elif action in {'SPAWN','PLAYER'}:
+                info = dict(self.reader.info)
+                if action == 'SPAWN': info.pop('Player',None)
+                self.s.preview_x,self.s.preview_y,self.s.preview_z = initial_position(info,self.s.dimension)
+            self.preview_failure = False
+            self.start_loading()
+            self.area.spaces.active.region_3d.view_location = Vector(blender_position(
+                (self.s.preview_x,self.s.preview_y,self.s.preview_z),self.origin))
+        elif action == 'SELECT':
+            self.corner = None
+            self.s.preview_selecting = True
+            self.s.status = 'Click two opposite blocks; drag colored face handles to resize XYZ.'
+        elif action == 'FRAME':
+            a = (self.s.min_x,self.s.min_y,self.s.min_z)
+            b = (self.s.max_x+1,self.s.max_y+1,self.s.max_z+1)
+            rv = self.area.spaces.active.region_3d
+            rv.view_location = Vector(blender_position(tuple((a[i]+b[i])/2 for i in range(3)),self.origin))
+            rv.view_distance = max(12, max(b[i]-a[i] for i in range(3))*2)
+        elif action == 'TOP':
+            rv = self.area.spaces.active.region_3d
+            rv.view_rotation = Quaternion((1,0,0,0))
+            rv.view_perspective = 'ORTHO'
 
     def tick(self):
         if self.iterator is not None:
@@ -253,6 +395,12 @@ class PreviewSession:
         if bounds == self.last_bounds: return
         self.last_bounds = bounds
         a,b = bounds[:3],tuple(n+1 for n in bounds[3:])
+        center = [(a[i]+b[i])/2 for i in range(3)]
+        self.handles = []
+        for axis in range(3):
+            for side in range(2):
+                point = list(center); point[axis] = (a,b)[side][axis]
+                self.handles.append((axis,side,Vector(blender_position(point,self.origin))))
         points = [blender_position((x,y,z),self.origin) for x in (a[0],b[0])
                   for y in (a[1],b[1]) for z in (a[2],b[2])]
         edges = [(i,i^bit) for i in range(8) for bit in (1,2,4) if i < i^bit]
@@ -274,7 +422,7 @@ class PreviewSession:
 
     def draw_box(self):
         if self.closed or bpy.context.window != self.window or bpy.context.area != self.area: return
-        if not self.box_batch: return
+        if not self.box_batch or not self.box_shader: return
         old_depth = gpu.state.depth_test_get()
         old_blend = gpu.state.blend_get()
         old_width = gpu.state.line_width_get()
@@ -314,10 +462,55 @@ class PreviewSession:
         for k,v in zip(_BOUND_KEYS,bounds): setattr(self.s,k,v)
         self.update_box()
 
+    def handle_at(self, event):
+        region, rv = region_for(self.area), self.area.spaces.active.region_3d
+        mouse = Vector((event.mouse_x-region.x,event.mouse_y-region.y))
+        candidates = []
+        for axis,side,point in self.handles:
+            xy = view3d_utils.location_3d_to_region_2d(region,rv,point)
+            if xy is not None and (xy-mouse).length <= 14:
+                candidates.append(((xy-mouse).length,axis,side,point))
+        return min(candidates,key=lambda h:h[0]) if candidates else None
+
+    def begin_drag(self, event):
+        handle = self.handle_at(event)
+        if handle is None: return False
+        _,axis,side,point = handle
+        region, rv = region_for(self.area), self.area.spaces.active.region_3d
+        # Project the Minecraft axis to screen space. Stable in perspective and
+        # orthographic views; edge-on axes are intentionally not draggable.
+        unit = Vector(blender_position(tuple(int(i==axis) for i in range(3)),(0,0,0)))
+        xy = view3d_utils.location_3d_to_region_2d(region,rv,point)
+        end = view3d_utils.location_3d_to_region_2d(region,rv,point+unit)
+        if xy is None or end is None or (end-xy).length < .2: return False
+        key = ('min_' if side==0 else 'max_')+'xyz'[axis]
+        self.drag = (key,getattr(self.s,key),Vector((event.mouse_x,event.mouse_y)),end-xy)
+        self.s.preview_selecting = False
+        return True
+
+    def drag_to(self, event):
+        key, original, start, direction = self.drag
+        delta = Vector((event.mouse_x,event.mouse_y))-start
+        value = original + round(delta.dot(direction)/direction.length_squared)
+        axis = key[-1]
+        value = min(value,getattr(self.s,'max_'+axis)) if key.startswith('min') else max(value,getattr(self.s,'min_'+axis))
+        setattr(self.s,key,value)
+        self.s.status = 'Resize %s = %d (Minecraft coordinates)' % (key,value)
+        self.update_box()
+
     def draw_hud(self):
         if self.closed or bpy.context.window != self.window or bpy.context.area != self.area: return
+        region, rv = region_for(self.area), self.area.spaces.active.region_3d
+        colors = ((1,.35,.3,1),(.35,1,.4,1),(.35,.65,1,1))
+        for axis,side,point in self.handles:
+            xy = view3d_utils.location_3d_to_region_2d(region,rv,point)
+            if xy is not None:
+                blf.size(0,20); blf.color(0,*colors[axis])
+                blf.position(0,xy.x-7,xy.y-7,0); blf.draw(0,'+')
+                blf.size(0,11); blf.position(0,xy.x+8,xy.y,0)
+                blf.draw(0,('Min ' if side==0 else 'Max ')+'XYZ'[axis])
         lines = ['MCenv | ' + str(self.reader.info.get('LevelName',self.reader.folder.name)) + ' | N > MCenv: selection settings',
-                 'S: select two blocks | MMB: orbit | Shift+MMB: pan | wheel: zoom',
+                 'S: two corners | drag + handles: resize XYZ | MMB: orbit | Shift+MMB: pan | wheel: zoom',
                  'Ctrl+wheel: Min Y | Alt+wheel: Max Y | P: load at view | Enter: import | Esc: cancel',
                  self.s.status]
         if self.s.preview_selecting: lines.append('SELECT: click first corner' if self.corner is None else 'SELECT: click opposite corner')
@@ -336,6 +529,10 @@ class PreviewSession:
         global _PREVIEW
         self.closed = True
         self.iterator = None
+        # A running callback returns None itself; unregister only outside it.
+        if self.pump_callback and bpy.app.timers.is_registered(self.pump_callback):
+            bpy.app.timers.unregister(self.pump_callback)
+        self.pump_callback = None
         if self.timer:
             self.wm.event_timer_remove(self.timer); self.timer = None
         if self.hud:
@@ -362,6 +559,9 @@ class PreviewSession:
             if not mesh.users: bpy.data.meshes.remove(mesh)
         for mat in self.materials:
             if not mat.users: bpy.data.materials.remove(mat)
+        for image in self.images:
+            if not image.users: bpy.data.images.remove(image)
+        if self.resources: self.resources.close()
         if self.scene: bpy.data.scenes.remove(self.scene)
         self.reader.cache.clear()
         _PREVIEW = None
@@ -376,7 +576,8 @@ class PreviewSession:
                     if area:
                         with bpy.context.temp_override(window=main_window,area=area,region=region_for(area)):
                             bpy.ops.mcenv.import_world('EXEC_DEFAULT',interactive_import=True)
-            except (ReferenceError,RuntimeError): traceback.print_exc()
+            except Exception as exc:
+                show_error('Could not finish world import', exc, self.source)
             return None
         bpy.app.timers.register(finish,first_interval=.05)
 
@@ -409,7 +610,7 @@ class MCENV_OT_preview_navigation(bpy.types.Operator):
 
     def invoke(self, context, event):
         self.session = _PREVIEW
-        self.session.timer = context.window_manager.event_timer_add(.03,window=context.window)
+        if self.session is None: return {'CANCELLED'}
         context.window_manager.modal_handler_add(self)
         return {'RUNNING_MODAL'}
 
@@ -420,43 +621,21 @@ class MCENV_OT_preview_navigation(bpy.types.Operator):
             if p.window not in list(context.window_manager.windows):
                 p.close(False)
                 return {'CANCELLED'}
-            if event.type == 'TIMER':
-                action,p.action = p.action,''
-                if action == 'CANCEL':
-                    p.close(False)
-                    return {'CANCELLED'}
-                if action == 'IMPORT':
-                    bounds = tuple(getattr(p.s,k) for k in _BOUND_KEYS)
-                    spans = [bounds[i+3]-bounds[i]+1 for i in range(3)]
-                    chunks = (p.s.max_x//16-p.s.min_x//16+1)*(p.s.max_z//16-p.s.min_z//16+1)
-                    if min(spans) <= 0 or spans[0]*spans[1]*spans[2] > 4000000 or chunks > 4096:
-                        p.s.status = 'Invalid/too large box: use Min <= Max, <=4 million cells and <=4096 chunks.'
-                    else:
-                        p.close(True)
-                        return {'FINISHED'}
-                elif action in {'RELOAD','VIEW','SPAWN','PLAYER'}:
-                    if action == 'VIEW':
-                        v = p.area.spaces.active.region_3d.view_location
-                        p.s.preview_x,p.s.preview_y,p.s.preview_z = picked_block(v,(0,0,0),p.origin)
-                    elif action in {'SPAWN','PLAYER'}:
-                        info = dict(p.reader.info)
-                        if action == 'SPAWN': info.pop('Player',None)
-                        pos = initial_position(info,p.s.dimension)
-                        p.s.preview_x,p.s.preview_y,p.s.preview_z = pos
-                    p.start_loading()
-                    location = blender_position((p.s.preview_x,p.s.preview_y,p.s.preview_z),p.origin)
-                    p.area.spaces.active.region_3d.view_location = Vector(location)
-                elif action == 'SELECT':
-                    p.corner = None
-                    p.s.preview_selecting = True
-                    p.s.status = 'Click two opposite blocks to define an inclusive XYZ box.'
-                p.tick()
-                return {'PASS_THROUGH'}
+            if event.type == 'TIMER': return {'PASS_THROUGH'}
             # Never consume fields, buttons, or keyboard input in the sidebar.
             region = region_for(p.area)
             inside = (region.x <= event.mouse_x < region.x+region.width and
                       region.y <= event.mouse_y < region.y+region.height)
             if not inside: return {'PASS_THROUGH'}
+            if p.drag:
+                if event.type == 'MOUSEMOVE': p.drag_to(event)
+                elif event.type == 'LEFTMOUSE' and event.value == 'RELEASE': p.drag = None
+                elif event.type == 'ESC' and event.value == 'PRESS':
+                    key,original,_,_ = p.drag; setattr(p.s,key,original)
+                    p.drag = None; p.update_box()
+                return {'RUNNING_MODAL'}
+            if event.type == 'LEFTMOUSE' and event.value == 'PRESS' and not p.s.preview_selecting:
+                if p.begin_drag(event): return {'RUNNING_MODAL'}
             if event.type == 'ESC' and event.value == 'PRESS':
                 p.close(False)
                 return {'CANCELLED'}
@@ -477,8 +656,10 @@ class MCENV_OT_preview_navigation(bpy.types.Operator):
         except Exception as exc:
             self.report({'ERROR'}, 'Preview stopped: ' + str(exc))
             traceback.print_exc()
-            p.close(False)
-            return {'CANCELLED'}
+            p.drag = None
+            p.s.status = 'Preview input error: %s. See MCenv Import Report.' % exc
+            show_error('Preview input error', exc, p.source)
+            return {'RUNNING_MODAL'}
         return {'PASS_THROUGH'}
 
     def cancel(self, context):
@@ -489,7 +670,7 @@ class MCENV_OT_preview_action(bpy.types.Operator):
     bl_idname = 'mcenv.preview_action'
     bl_label = 'Preview Action'
     bl_options = {'INTERNAL'}
-    action: EnumProperty(items=[(s,s,'') for s in ('SELECT','RELOAD','VIEW','SPAWN','PLAYER','IMPORT','CANCEL')])
+    action: EnumProperty(items=[(s,s,'') for s in ('SELECT','RELOAD','VIEW','SPAWN','PLAYER','IMPORT','CANCEL','FRAME','TOP')])
 
     def execute(self, context):
         if not _PREVIEW: return {'CANCELLED'}
@@ -528,7 +709,10 @@ class MCENV_PT_world_preview(bpy.types.Panel):
         layout.label(text=str(p.reader.info.get('LevelName',p.reader.folder.name)),icon='WORLD')
         layout.label(text='Dimension: ' + s.dimension.title())
         action_button(layout,'SELECT','Select two corners (S)','RESTRICT_SELECT_OFF')
-        layout.label(text='Click two blocks; then adjust depth below.')
+        layout.label(text='Click two blocks; drag + face handles to resize.')
+        row = layout.row(align=True)
+        action_button(row,'FRAME','Frame selection','VIEWZOOM')
+        action_button(row,'TOP','Top view','AXIS_TOP')
         box = layout.box(); box.label(text='Minecraft XYZ · inclusive')
         for axis in ('x','y','z'):
             row = box.row(align=True); row.prop(s,'min_'+axis); row.prop(s,'max_'+axis)
@@ -553,7 +737,7 @@ class MCENV_PT_world_preview(bpy.types.Panel):
         action_button(row,'PLAYER','Player / spawn')
         action_button(row,'SPAWN','World spawn')
         box.label(text='Only generated chunks are shown.')
-        box.label(text='Preview: approximate colored cubes.')
+        box.label(text='Preview: local textured models.' if p.resources else 'Preview: approximate colored cubes.')
         for i in range(0,len(s.status),42): layout.label(text=s.status[i:i+42])
 
 

@@ -46,6 +46,7 @@ class MCENV_WorldSettings(bpy.types.PropertyGroup):
     face_limit: IntProperty(name='Face limit', default=500000, min=1000, max=2000000)
     environment: BoolProperty(name='Create / synchronize MCenv environment', default=False)
     status: StringProperty(default='Choose a world, then set a small import area.')
+    preview_textures: BoolProperty(name='Textured model preview (uses client JAR)', default=True, description='Use local block models and textures; falls back to colored cubes without assets')
     preview_radius: IntProperty(name='Preview radius (chunks)', default=2, min=1, max=6, description='Loads (2r+1) squared chunks; preview has a 160,000 face safety limit')
     preview_x: IntProperty(name='Center X', default=0)
     preview_y: IntProperty(name='Center Y', default=64, min=-2048, max=2047)
