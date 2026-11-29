@@ -46,6 +46,13 @@ class MCENV_WorldSettings(bpy.types.PropertyGroup):
     face_limit: IntProperty(name='Face limit', default=500000, min=1000, max=2000000)
     environment: BoolProperty(name='Create / synchronize MCenv environment', default=False)
     status: StringProperty(default='Choose a world, then set a small import area.')
+    preview_radius: IntProperty(name='Preview radius (chunks)', default=2, min=1, max=6, description='Loads (2r+1) squared chunks; preview has a 160,000 face safety limit')
+    preview_x: IntProperty(name='Center X', default=0)
+    preview_y: IntProperty(name='Center Y', default=64, min=-2048, max=2047)
+    preview_z: IntProperty(name='Center Z', default=0)
+    preview_low: IntProperty(name='Preview Min Y', default=-64, min=-2048, max=2047)
+    preview_high: IntProperty(name='Preview Max Y', default=319, min=-2048, max=2047)
+    preview_selecting: BoolProperty(default=False, options={'SKIP_SAVE'})
     tint_grass: FloatVectorProperty(size=3, default=(1,1,1), options={'HIDDEN'})
     tint_foliage: FloatVectorProperty(size=3, default=(1,1,1), options={'HIDDEN'})
     tint_water: FloatVectorProperty(size=3, default=(1,1,1), options={'HIDDEN'})
@@ -137,7 +144,10 @@ class MCENV_OT_world_spawn(bpy.types.Operator):
             info = read_level(selected_path(s) / 'level.dat')
             if s.dimension != 'OVERWORLD':
                 raise WorldError('World spawn is an Overworld coordinate. Enter coordinates for this dimension manually.')
-            x,y,z = (int(info.get('Spawn' + axis, default)) for axis, default in [('X',0),('Y',64),('Z',0)])
+            from .preview_data import initial_position
+            spawn_info = dict(info)
+            spawn_info.pop('Player', None)
+            x,y,z = initial_position(spawn_info, 'OVERWORLD')
             s.min_x, s.max_x = x - 16, x + 15
             s.min_z, s.max_z = z - 16, z + 15
             s.min_y, s.max_y = max(-2048,y - 24), min(2047,y + 40)
@@ -383,6 +393,8 @@ class MCENV_OT_import_world(bpy.types.Operator):
     bl_label = 'Import World'
     bl_description = 'Read Java world directly, using selected XYZ area; Esc cancels and removes partial import'
     bl_options = {'REGISTER', 'UNDO'}
+    direct_selection: BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'})
+    interactive_import: BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'})
     _session = None
     _timer = None
     _iterator = None
@@ -391,6 +403,9 @@ class MCENV_OT_import_world(bpy.types.Operator):
         global _ACTIVE
         if _ACTIVE:
             raise WorldError('Another MCenv world import is already running')
+        from .world_preview import _PREVIEW
+        if _PREVIEW:
+            raise WorldError('Confirm or cancel the open world preview first')
         self._session = ImportSession(context)
         self._iterator = self._session.run()
         _ACTIVE = self
@@ -419,7 +434,7 @@ class MCENV_OT_import_world(bpy.types.Operator):
         # Synchronous path for background Blender and repeatable automated tests.
         try:
             self.start(context)
-            if not bpy.app.background and getattr(self, '_interactive', False):
+            if not bpy.app.background and (self.interactive_import or getattr(self, '_interactive', False)):
                 context.window_manager.progress_begin(0, len(self._session.coords))
                 self._timer = context.window_manager.event_timer_add(.03, window=context.window)
                 context.window_manager.modal_handler_add(self)
@@ -436,6 +451,8 @@ class MCENV_OT_import_world(bpy.types.Operator):
     def invoke(self, context, event):
         if bpy.app.background:
             return self.execute(context)
+        if not self.direct_selection:
+            return bpy.ops.mcenv.world_browser('INVOKE_DEFAULT')
         s = context.scene.mcenv_world
         self._interactive = True
         self.warning = ('Independent blocks can be expensive. ' if s.mode == 'BLOCKS' else '') + ('No resources selected: cube-only magenta preview.' if not s.resources else 'Basic JSON models; unsupported blocks use cube fallback.')
@@ -452,7 +469,7 @@ class MCENV_OT_import_world(bpy.types.Operator):
             self.end(context)
             self._session.scene.mcenv_world.status = 'Import cancelled; partial import removed.'
             return {'CANCELLED'}
-        if event.type != 'TIMER' or event.timer != self._timer:
+        if event.type != 'TIMER':
             return {'PASS_THROUGH'}
         try:
             until = time.monotonic() + .012
@@ -556,10 +573,17 @@ class MCENV_PT_sidebar(bpy.types.Panel):
     bl_category = 'MCenv'
     bl_order = 0
 
+    @classmethod
+    def poll(cls, context):
+        return context.scene is not None and not context.scene.get('mcenv_preview_scene')
+
     def draw(self, context):
         layout = self.layout
         s = context.scene.mcenv_world
-        layout.enabled = _ACTIVE is None
+        from .world_preview import _PREVIEW
+        layout.enabled = _ACTIVE is None and _PREVIEW is None
+        layout.operator_context = 'INVOKE_DEFAULT'
+        layout.operator('mcenv.import_world',text='Import World · 3D Browser',icon='WORLD')
         layout.label(text='Java Edition · Direct Anvil import', icon='WORLD')
         layout.prop(s,'saves')
         layout.operator('mcenv.scan_worlds',icon='FILE_REFRESH')
@@ -585,7 +609,7 @@ class MCENV_PT_sidebar(bpy.types.Panel):
         layout.prop(s,'face_limit')
         layout.prop(s,'environment')
         layout.operator_context = 'INVOKE_DEFAULT'
-        layout.operator('mcenv.import_world',icon='IMPORT')
+        layout.operator('mcenv.import_world',text='Import numeric selection',icon='IMPORT').direct_selection = True
         layout.separator()
         layout.operator('mcenv.import_world_obj',icon='FILE_3D')
         layout.label(text='OBJ cannot recover original block IDs.')
@@ -602,6 +626,10 @@ class MCENV_PT_sidebar_environment(bpy.types.Panel):
     bl_category = 'MCenv'
     bl_order = 1
     bl_options = {'DEFAULT_CLOSED'}
+
+    @classmethod
+    def poll(cls, context):
+        return context.scene is not None and not context.scene.get('mcenv_preview_scene')
 
     def draw(self, context):
         from .ui import MCENV_PT_environment

@@ -1,0 +1,105 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Read-only, bounded voxel preview. Independent of Blender and game assets.
+
+This is original Python code, not a port/copy of Mine-imator's C++ renderer.
+Preview colors are approximate; the final importer uses the user's resources.
+"""
+from math import floor
+from .world_data import AIR_NAMES
+from .world_models import FACE_VERTICES, DIRECTIONS, blender_position
+
+
+COLORS = ((.43,.45,.48,1), (.27,.58,.14,1), (.12,.36,.09,1),
+          (.38,.23,.12,1), (.78,.70,.43,1), (.08,.32,.72,1),
+          (.95,.22,.025,1), (.88,.93,.97,1), (.37,.08,.07,1),
+          (.72,.67,.42,1), (.5,.3,.65,1))
+
+
+def color_index(name):
+    name = name.split(':')[-1]
+    if 'water' in name or 'ice' in name: return 5
+    if 'lava' in name or 'magma' in name: return 6
+    if 'snow' in name or 'quartz' in name: return 7
+    if 'leaves' in name or 'vine' in name: return 2
+    if any(s in name for s in ('grass', 'fern', 'moss', 'lily')): return 1
+    if any(s in name for s in ('dirt', 'log', 'wood', 'planks', 'root')): return 3
+    if any(s in name for s in ('sand', 'terracotta')): return 4
+    if any(s in name for s in ('netherrack', 'nether_brick', 'crimson')): return 8
+    if 'end_stone' in name: return 9
+    if any(s in name for s in ('stone', 'ore', 'deepslate', 'gravel', 'bedrock', 'andesite', 'tuff')): return 0
+    return 10
+
+
+def initial_position(info, dimension):
+    """Use the player only when it belongs to the chosen dimension."""
+    player = info.get('Player', {})
+    dim = player.get('Dimension', 'minecraft:overworld')
+    dim = {0:'OVERWORLD', -1:'NETHER', 1:'END', 'minecraft:overworld':'OVERWORLD',
+           'minecraft:the_nether':'NETHER', 'minecraft:the_end':'END'}.get(dim)
+    pos = player.get('Pos')
+    if dim == dimension and isinstance(pos, (list, tuple)) and len(pos) == 3:
+        return tuple(floor(float(n)) for n in pos)
+    if dimension != 'OVERWORLD':
+        return (0, 64, 0)
+    spawn = info.get('spawn', {}).get('pos')
+    if isinstance(spawn, (list, tuple)) and len(spawn) == 3:
+        return tuple(int(n) for n in spawn)
+    return tuple(int(info.get('Spawn' + a, d)) for a, d in [('X',0),('Y',64),('Z',0)])
+
+
+def picked_block(location, normal, origin):
+    """Move inside the hit voxel; convert Blender (X,-Z,Y) to Minecraft."""
+    p = [location[i] - normal[i] * .001 for i in range(3)]
+    return (floor(p[0] + origin[0]), floor(p[2] + origin[1]), floor(-p[1] + origin[2]))
+
+
+def selection_bounds(a, b):
+    return tuple(min(a[i], b[i]) for i in range(3)) + tuple(max(a[i], b[i]) for i in range(3))
+
+
+def chunk_order(x, z, radius):
+    cx, cz = x // 16, z // 16
+    return sorted(((cx+dx, cz+dz) for dz in range(-radius,radius+1)
+                   for dx in range(-radius,radius+1)),
+                  key=lambda p:(p[0]-cx)**2 + (p[1]-cz)**2)
+
+
+def preview_chunk(reader, cx, cz, origin, low, high, face_limit):
+    """Yield cooperatively every 256 cells, then one mesh payload.
+
+    Interior lookup uses local arrays; adjacent chunks are read through the LRU.
+    No dense world-sized array and no worker thread ever touches Blender data.
+    """
+    sections = reader.chunk(cx, cz)
+    verts, faces, colors = [], [], []
+    for sy, (states, indices) in sorted(sections.items(), reverse=True):
+        if sy*16 > high or sy*16+15 < low: continue
+        solid = [s[0] not in AIR_NAMES for s in states]
+        if not any(solid): continue
+        palette_colors = [color_index(s[0]) for s in states]
+        for ly in range(min(15, high-sy*16), max(0,low-sy*16)-1, -1):
+            for lz in range(16):
+                for lx in range(16):
+                    idx = ly*256 + lz*16 + lx
+                    state = indices[idx]
+                    if not solid[state]: continue
+                    x,y,z = cx*16+lx,sy*16+ly,cz*16+lz
+                    for direction, (dx,dy,dz) in DIRECTIONS.items():
+                        nx,ny,nz = lx+dx,ly+dy,lz+dz
+                        if y+dy < low or y+dy > high:
+                            visible = True
+                        elif 0 <= nx < 16 and 0 <= ny < 16 and 0 <= nz < 16:
+                            visible = not solid[indices[ny*256+nz*16+nx]]
+                        else:
+                            visible = reader.block(x+dx,y+dy,z+dz)[0] in AIR_NAMES
+                        if not visible: continue
+                        if len(faces) >= face_limit:
+                            yield (verts,faces,colors,True)
+                            return
+                        start = len(verts)
+                        verts.extend(blender_position((x+v[0],y+v[1],z+v[2]),origin)
+                                     for v in FACE_VERTICES[direction])
+                        faces.append(tuple(range(start,start+4)))
+                        colors.append(palette_colors[state])
+                yield None
+    yield (verts,faces,colors,False)
