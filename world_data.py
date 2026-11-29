@@ -170,6 +170,9 @@ class WorldReader:
             raise WorldError('Select a Java world folder containing level.dat')
         self.info = read_level(self.folder / 'level.dat')
         self.region = self.folder / self.DIMENSIONS[dimension]
+        modern = {'OVERWORLD':'overworld','NETHER':'the_nether','END':'the_end'}
+        alternate = self.folder / 'dimensions' / 'minecraft' / modern[dimension] / 'region'
+        if alternate.is_dir(): self.region = alternate
         if not self.region.is_dir():
             raise WorldError('Selected dimension has no region folder')
         self.cache_size = cache_size
