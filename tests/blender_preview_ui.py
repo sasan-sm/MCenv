@@ -6,6 +6,7 @@ No test-only code paths are present in the add-on.
 """
 from pathlib import Path
 import importlib.util
+import os
 import sys
 import tempfile
 import time
@@ -16,6 +17,8 @@ import subprocess
 wm_process = subprocess.Popen(['openbox'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
 
 import bpy
+bpy.context.preferences.view.show_splash = False
+bpy.context.preferences.system.viewport_aa = 'OFF'
 from mathutils import Vector
 from bpy_extras import view3d_utils
 from types import SimpleNamespace
@@ -33,8 +36,8 @@ temp = tempfile.TemporaryDirectory(prefix='mcenv_ui_')
 root = Path(temp.name)
 blocks = {(x,0,z):'minecraft:grass_block' for x in range(-16,32) for z in range(-16,32)}
 blocks.update({(x,y,z):'minecraft:stone' for x in range(4,9) for z in range(4,9) for y in range(1,6)})
-world = create_world(root/'saves'/'World',blocks)
-resource = create_resources(root/'assets.zip')
+world = create_world(root/'saves'/'World',blocks,version=5023,palette_format='mixed')
+resource = Path(os.environ['MCENV_TEST_CLIENT']) if os.environ.get('MCENV_TEST_CLIENT') else create_resources(root/'assets.zip')
 main = bpy.context.window
 source = main.scene
 area = next(a for a in main.screen.areas if a.type=='VIEW_3D')
@@ -76,9 +79,11 @@ def update():
             return .7
         elif stage == .5:
             subprocess.run(['scrot','--overwrite',str(artifacts/'browser.png')],check=True)
-            # The startup splash may own keyboard focus; click the visible
-            # chooser confirmation at this test display's known coordinates.
-            subprocess.run(['xdotool','mousemove','620','940','click','1'],check=True)
+            # Click the real chooser confirmation. Compact mode keeps the GUI
+            # regression runnable on 1 GiB CI machines with software rendering.
+            width,height = map(int,subprocess.check_output(['xdotool','getdisplaygeometry'],text=True).split())
+            x,y = (500,height-7) if width <= 900 else (620,940)
+            subprocess.run(['xdotool','mousemove',str(x),str(y),'click','1'],check=True)
             state['stage'] = 1
         elif stage == 1:
             p = pmod._PREVIEW

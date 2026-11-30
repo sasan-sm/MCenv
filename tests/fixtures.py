@@ -48,7 +48,8 @@ def pack_indices(indices, palette_size, padded):
     return [value if value < 1<<63 else value-(1<<64) for value in words]
 
 
-def create_world(folder, blocks, version=3955, compression=2, external=False):
+def create_world(folder, blocks, version=3955, compression=2, external=False,
+                 palette_format='legacy'):
     folder = Path(folder)
     region = folder/'region'; region.mkdir(parents=True,exist_ok=True)
     (folder/'level.dat').write_bytes(gzip.compress(nbt({'Data':(10,{
@@ -62,15 +63,27 @@ def create_world(folder, blocks, version=3955, compression=2, external=False):
         section_data = []
         for sy, entries in sorted(sections.items()):
             palette_names = ['minecraft:air'] + sorted(set(entries.values())-{'minecraft:air'})
-            palette = [{'Name':(8,name)} for name in palette_names]
+            if palette_format == 'strings':
+                palette = (8, palette_names)
+            elif palette_format == 'modern':
+                palette = (10, [{'id': (8, name)} for name in palette_names])
+            elif palette_format == 'mixed':
+                # NBT mixed lists wrap string values in an empty-name compound.
+                palette = (10, [({'': (8, name)} if name.endswith('air') else
+                                 {'id': (8, name), 'properties': (10,
+                                  {'snowy': (8, 'false')} if name.endswith('grass_block') else
+                                  {'axis': (8, 'y')} if name.endswith('_log') else {})})
+                                for name in palette_names])
+            else:
+                palette = (10, [{'Name': (8, name)} for name in palette_names])
             indices = [0]*4096
             for (x,y,z),name in entries.items():
                 indices[y*256+z*16+x] = palette_names.index(name)
             states = pack_indices(indices,len(palette),version>=2529)
             if version >= 2834:
-                section_data.append({'Y':(1,sy),'block_states':(10,{'palette':(9,(10,palette)),'data':(12,states)})})
+                section_data.append({'Y':(1,sy),'block_states':(10,{'palette':(9,palette),'data':(12,states)})})
             else:
-                section_data.append({'Y':(1,sy),'Palette':(9,(10,palette)),'BlockStates':(12,states)})
+                section_data.append({'Y':(1,sy),'Palette':(9,palette),'BlockStates':(12,states)})
         chunk = {'xPos':(3,cx),'zPos':(3,cz),'Status':(8,'minecraft:full'),
                  'sections' if version>=2834 else 'Sections':(9,(10,section_data))}
         root = dict(chunk,DataVersion=(3,version)) if version>=2834 else {'DataVersion':(3,version),'Level':(10,chunk)}

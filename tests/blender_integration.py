@@ -66,6 +66,24 @@ with tempfile.TemporaryDirectory(prefix='mcenv_test_') as temp:
     check(sorted(tuple(o['mcenv_xyz']) for o in objects)==[(0,0,0),(1,0,0)],'Original coordinates preserved')
     check(objects[0].location != objects[1].location,'Blocks individually positioned')
 
+    # 26.3 palettes must import real Blender geometry, not just decode in Python.
+    for form in ('strings', 'modern', 'mixed'):
+        s.folder = str(create_world(root / ('palette_' + form), blocks,
+                                    version=5009, palette_format=form))
+        for mode in ('CHUNKS', 'BLOCKS'):
+            s.mode = mode
+            session = ImportSession(bpy.context)
+            try:
+                for _ in session.run(): pass
+                check(session.blocks == 2, '26.3 %s/%s reads both blocks' % (form, mode))
+                expected_faces = 10 if mode == 'CHUNKS' else 12
+                check(sum(len(o.data.polygons) for o in session.collection.objects) == expected_faces,
+                      '26.3 %s/%s produces correct geometry' % (form, mode))
+                check(all(o.data.uv_layers and o.data.materials for o in session.collection.objects),
+                      '26.3 %s/%s retains UVs and materials' % (form, mode))
+            finally:
+                session.close(rollback=True)
+
     # Boundary culling must work across chunk boundaries and close area cuts.
     s.folder=str(create_world(root/'boundary',{(15,0,0):'minecraft:stone',(16,0,0):'minecraft:stone'}))
     s.mode='CHUNKS'; s.min_x=15; s.max_x=16

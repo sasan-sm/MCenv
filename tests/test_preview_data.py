@@ -100,6 +100,31 @@ class PreviewTests(unittest.TestCase):
                 self.assertIn('mod:unknown',assets.missing)
             finally: assets.close()
 
+    def test_26_3_preview_matches_legacy_geometry(self):
+        # Same scene through every palette schema, both colored and textured.
+        blocks = {(15, 78, 0): 'minecraft:stone', (16, 78, 0): 'minecraft:stone',
+                  (15, 79, 0): 'minecraft:grass_block'}
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            assets = m.Resources(create_resources(root / 'assets.zip'))
+            try:
+                baseline = {}
+                for form in ('legacy', 'strings', 'modern', 'mixed'):
+                    world = create_world(root / form, blocks, version=5009, palette_format=form)
+                    for textured in (False, True):
+                        reader = d.WorldReader(world)
+                        meshes = [next(v for v in p.preview_chunk(reader, cx, 0, (0,78,0),
+                                  -64, 319, 100, assets if textured else None) if v is not None)
+                                  for cx in (0, 1)]
+                        geometry = [(v, f, clipped) for v, f, colors, clipped in meshes]
+                        if form == 'legacy':
+                            baseline[textured] = geometry
+                        else:
+                            self.assertEqual(geometry, baseline[textured])
+                        self.assertEqual(sum(len(mesh[1]) for mesh in meshes), 14)
+            finally:
+                assets.close()
+
     def test_modern_dimension_layout(self):
         with tempfile.TemporaryDirectory() as t:
             world = create_world(t,{(0,0,0):'minecraft:stone'})

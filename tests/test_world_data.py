@@ -62,6 +62,40 @@ class DataTests(unittest.TestCase):
                     self.assertEqual(world.block(500,0,500),d.AIR)
                     self.assertEqual(len(d.list_worlds(Path(temp).parent))>=1,True)
 
+    def test_26_3_palette_entries(self):
+        cases = [
+            ('stone', ('minecraft:stone', ())),
+            ('minecraft:cave_air', ('minecraft:cave_air', ())),
+            ({'Name': 'minecraft:oak_log', 'Properties': {'axis': 'x'}},
+             ('minecraft:oak_log', (('axis', 'x'),))),
+            ({'id': 'oak_log', 'properties': {'axis': 'z', 'waterlogged': 'false'}},
+             ('minecraft:oak_log', (('axis', 'z'), ('waterlogged', 'false')))),
+            ({'': 'air'}, d.AIR),
+        ]
+        for raw, expected in cases:
+            with self.subTest(entry=raw):
+                self.assertEqual(d.state_key(raw), expected)
+
+    def test_26_3_palette_region_roundtrip(self):
+        blocks = {(-1, -1, -1): 'minecraft:stone', (0, 78, 0): 'minecraft:oak_log'}
+        for form in ('strings', 'modern', 'mixed'):
+            for compression in (1, 2, 3):
+                with self.subTest(form=form, compression=compression), tempfile.TemporaryDirectory() as temp:
+                    world = d.WorldReader(create_world(temp, blocks, version=5009,
+                        compression=compression, palette_format=form))
+                    for pos, name in blocks.items():
+                        expected = (('axis', 'y'),) if form == 'mixed' and name.endswith('_log') else ()
+                        self.assertEqual(world.block(*pos), (name, expected))
+                    self.assertEqual(world.block(1, 78, 0), d.AIR)
+                    self.assertEqual(len(list(world.blocks(0, 0, (0, 78, 0, 1, 78, 1)))), 1)
+
+    def test_invalid_palette_entry_has_actionable_error(self):
+        for raw in (None, 12, [], {}, {'id': ''}, {'id': 42},
+                    {'Name': 'stone', 'Properties': 'bad'},
+                    {'id': 'stone', 'properties': {'axis': []}}):
+            with self.subTest(entry=raw), self.assertRaises(d.WorldError):
+                d.state_key(raw)
+
     def test_external_chunks(self):
         with tempfile.TemporaryDirectory() as temp:
             world=d.WorldReader(create_world(temp,{(-33,0,31):'minecraft:stone'},external=True))
