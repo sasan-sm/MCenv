@@ -125,7 +125,28 @@ def list_worlds(saves):
 
 
 def state_key(entry):
-    return (entry.get('Name', 'minecraft:air'), tuple(sorted(entry.get('Properties', {}).items())))
+    """Normalize pre-26.3 and 26.3+ palettes without changing index order.
+
+    New saves can store a list of strings, or compounds using id/properties.
+    In a mixed NBT list a plain string is wrapped as {"": "minecraft:air"}.
+    Both the browser and the final importer consume this canonical state key.
+    """
+    if isinstance(entry, str):
+        name, properties = entry, {}
+    elif isinstance(entry, dict):
+        name = entry.get('Name', entry.get('id', entry.get('')))
+        properties = entry.get('Properties', entry.get('properties', {}))
+    else:
+        raise WorldError('Invalid block palette entry: expected a string or compound')
+    if not isinstance(name, str) or not name:
+        raise WorldError('Block palette entry has no valid Name/id/string value')
+    if not isinstance(properties, dict) or any(
+            not isinstance(k, str) or not isinstance(v, str)
+            for k, v in properties.items()):
+        raise WorldError('Invalid block properties: expected a compound of strings')
+    if ':' not in name:
+        name = 'minecraft:' + name
+    return name, tuple(sorted(properties.items()))
 
 
 AIR = ('minecraft:air', ())
