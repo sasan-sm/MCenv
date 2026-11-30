@@ -95,10 +95,10 @@ def preview_chunk(reader, cx, cz, origin, low, high, face_limit, resources=None)
                             visible = True
                         elif 0 <= nx < 16 and 0 <= ny < 16 and 0 <= nz < 16:
                             neighbor = states[indices[ny*256+nz*16+nx]]
-                            visible = (not resources.opaque(neighbor) if resources else neighbor[0] in AIR_NAMES)
+                            visible = (not resources.occludes(block, neighbor) if resources else neighbor[0] in AIR_NAMES)
                         else:
                             neighbor = reader.block(x+dx,y+dy,z+dz)
-                            visible = (not resources.opaque(neighbor) if resources else neighbor[0] in AIR_NAMES)
+                            visible = (not resources.occludes(block, neighbor) if resources else neighbor[0] in AIR_NAMES)
                         if not visible: continue
                         if len(faces) >= face_limit:
                             yield (verts,faces,colors,True)
@@ -109,4 +109,44 @@ def preview_chunk(reader, cx, cz, origin, low, high, face_limit, resources=None)
                         faces.append(tuple(range(start,start+4)))
                         colors.append((texture,block,tint,uv) if resources else palette_colors[state])
                 yield None
+    yield (verts,faces,colors,False)
+
+
+def preview_surface(reader, cx, cz, origin, low, high, face_limit):
+    """Bounded, explicitly approximate height-field proxy for a costly chunk.
+
+    Covers every non-air column, not the first few blocks of a truncated mesh.
+    No textures/models/caves: the UI and report must disclose use of this LOD.
+    At most 256 tops plus 1024 side quads, even for a full-height chunk.
+    """
+    heights = {}
+    for sy, (states, indices) in sorted(reader.chunk(cx, cz).items(), reverse=True):
+        if sy*16 > high or sy*16+15 < low:
+            continue
+        for ly in range(min(15, high-sy*16), max(0, low-sy*16)-1, -1):
+            for lz in range(16):
+                for lx in range(16):
+                    if (lx,lz) in heights:
+                        continue
+                    state = states[indices[ly*256+lz*16+lx]]
+                    if state[0] not in AIR_NAMES:
+                        heights[lx,lz] = (sy*16+ly, color_index(state[0]))
+            yield None
+    verts, faces, colors = [], [], []
+    for (lx,lz), (y,color) in heights.items():
+        x,z = cx*16+lx, cz*16+lz
+        panels = [FACE_VERTICES['up']]
+        if face_limit >= 1280:
+            for direction in ('east','west','south','north'):
+                dx,_,dz = DIRECTIONS[direction]
+                bottom = heights.get((lx+dx,lz+dz), (low-1,0))[0]+1
+                if bottom < y+1:
+                    panels.append(tuple((v[0], v[1]*(y+1-bottom)+bottom-y, v[2])
+                                        for v in FACE_VERTICES[direction]))
+        for points in panels:
+            start = len(verts)
+            verts.extend(blender_position((x+v[0],y+v[1],z+v[2]),origin) for v in points)
+            faces.append(tuple(range(start,start+4)))
+            colors.append(color)
+        yield None
     yield (verts,faces,colors,False)

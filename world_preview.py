@@ -21,7 +21,7 @@ from mathutils import Vector, Quaternion
 
 from .world_data import WorldReader, WorldError, list_worlds, minecraft_home
 from .preview_data import (COLORS, chunk_order, initial_position, picked_block,
-                           selection_bounds, preview_chunk)
+                           selection_bounds, preview_chunk, preview_surface)
 from .world_models import blender_position
 
 _PREVIEW = None
@@ -92,8 +92,11 @@ class MCENV_OT_world_browser(bpy.types.Operator):
         layout.prop(s,'resources')
         layout.label(text='Matching installed client JAR is detected when possible.')
         layout.prop(s,'preview_textures')
+        if s.preview_textures:
+            layout.prop(s,'preview_shading')
         layout.label(text='Local JAR: textured models. Without assets: colored cube preview.')
         layout.prop(s,'preview_radius')
+        layout.prop(s,'preview_face_limit')
         layout.label(text='Save and close Minecraft before opening the preview.', icon='INFO')
 
     def execute(self, context):
@@ -166,6 +169,9 @@ class PreviewSession:
         self.resources = None
         self.images = []
         self.material_cache = {}
+        self.image_cache = {}
+        self.proxy_chunks = []
+        self.resource_config = None
         self.missing_textures = set()
         self.sidebar_attempts = 0
         self.resource_warning = ''
@@ -188,6 +194,11 @@ class PreviewSession:
         self.area = area
         self.scene = bpy.data.scenes.new('MCenv World Preview (temporary)')
         self.scene['mcenv_preview_scene'] = True
+        # The default 512 MiB EEVEE shadow pool is excessive for a disposable
+        # browser and can exhaust RAM/VRAM before even a tiny world is drawn.
+        # Touch only the temporary scene, never the user's render settings.
+        if hasattr(self.scene, 'eevee') and hasattr(self.scene.eevee, 'shadow_pool_size'):
+            self.scene.eevee.shadow_pool_size = '16'
         self.window.scene = self.scene
         space = self.area.spaces.active
         space.show_region_ui = True
@@ -197,8 +208,7 @@ class PreviewSession:
         space.overlay.show_cursor = False
         space.overlay.show_axis_x = space.overlay.show_axis_y = False
         self.configure_resources()
-        space.shading.type = 'SOLID'
-        space.shading.color_type = 'TEXTURE' if self.resources else 'MATERIAL'
+        self.configure_shading(space)
         space.shading.light = 'STUDIO'
         space.shading.background_type = 'VIEWPORT'
         space.shading.background_color = (.035,.045,.065)
@@ -223,8 +233,34 @@ class PreviewSession:
         self.pump_callback = self.pump
         bpy.app.timers.register(self.pump_callback, first_interval=.05)
 
+    def configure_shading(self, space):
+        # Workbench TEXTURE ignores tint nodes, alpha overlays and animation UVs.
+        space.shading.type = self.s.preview_shading if self.resources else 'SOLID'
+        space.shading.color_type = 'TEXTURE' if self.resources else 'MATERIAL'
+        space.shading.use_scene_world = False
+        space.shading.use_scene_lights = False
+
     def configure_resources(self):
         from .world_models import Resources
+        config = (self.s.resources, self.s.preview_textures)
+        if config == self.resource_config:
+            return
+        self.resource_config = config
+        if self.resources:
+            self.resources.close()
+        self.resources = None
+        self.resource_warning = ''
+        for mat in list(self.material_cache.values()):
+            if not mat.users:
+                self.materials.remove(mat)
+                bpy.data.materials.remove(mat)
+        self.material_cache.clear()
+        for image in list(self.images):
+            if not image.users:
+                bpy.data.images.remove(image)
+                self.images.remove(image)
+        self.image_cache.clear()
+        self.missing_textures.clear()
         # A stale JAR path must not prevent the world browser from opening.
         if self.s.resources and self.s.preview_textures:
             try:
@@ -243,17 +279,23 @@ class PreviewSession:
         adapter = SimpleNamespace(scene=self.source, resources=self.resources,
                                   materials=self.materials, images=self.images,
                                   material_cache=self.material_cache,
+                                  image_cache=self.image_cache,
                                   missing_textures=self.missing_textures)
         return ImportSession.material(adapter,texture,state,tint)
 
     def start_loading(self):
+        self.iterator = None  # Release any suspended partial payload before reload.
         for obj in list(self.objects): bpy.data.objects.remove(obj, do_unlink=True)
         for mesh in list(self.meshes):
             if not mesh.users: bpy.data.meshes.remove(mesh)
         self.objects.clear(); self.meshes.clear()
+        self.configure_resources()
+        if self.area:
+            self.configure_shading(self.area.spaces.active)
         self.reader.cache.clear()
         self.loaded = self.faces = 0
         self.truncated = False
+        self.proxy_chunks.clear()
         self.errors.clear()
         if self.resource_warning: self.errors.append(self.resource_warning)
         self.corner = None
@@ -266,53 +308,71 @@ class PreviewSession:
         low,high = s.preview_low,s.preview_high
         if low > high: raise WorldError('Preview Min Y must be <= Max Y')
         chunk_coords = chunk_order(s.preview_x,s.preview_z,s.preview_radius)
+        # Reserve a fair share for EVERY chunk. Never spend the entire budget
+        # halfway down the nearest chunk, then silently omit the rest of the map.
+        budget = max(256, s.preview_face_limit // len(chunk_coords))
         for cx,cz in chunk_coords:
-            if self.faces >= 160000:
-                self.truncated = True
-                break
             try:
-                for payload in preview_chunk(self.reader,cx,cz,self.origin,low,high,160000-self.faces,self.resources):
-                    if payload is not None:
-                        verts,faces,colors,clipped = payload
-                        self.truncated |= clipped
-                        if faces:
-                            mesh = bpy.data.meshes.new('MCenv preview chunk')
-                            self.meshes.append(mesh)
-                            mesh.from_pydata(verts,[],faces)
-                            if self.resources:
-                                slots, indices, uv_coords = {}, [], []
-                                for texture,state,tint,uv in colors:
-                                    mat = self.material(texture,state,tint)
-                                    if mat.name not in slots:
-                                        slots[mat.name] = len(slots)
-                                        mesh.materials.append(mat)
-                                    indices.append(slots[mat.name])
-                                    uv_coords.extend(v for pair in uv for v in pair)
-                                mesh.polygons.foreach_set('material_index',indices)
-                                layer = mesh.uv_layers.new(name='UVMap')
-                                layer.data.foreach_set('uv',uv_coords)
-                            else:
-                                for mat in self.materials: mesh.materials.append(mat)
-                                mesh.polygons.foreach_set('material_index', colors)
-                            mesh.update()
-                            obj = bpy.data.objects.new('Preview %d,%d' % (cx,cz),mesh)
-                            self.objects.append(obj)
-                            self.scene.collection.objects.link(obj)
-                            self.faces += len(faces)
+                payload = None
+                for part in preview_chunk(self.reader,cx,cz,self.origin,low,high,budget,self.resources):
+                    if part is not None:
+                        payload = part
                     yield
+                verts,faces,colors,clipped = payload
+                textured = bool(self.resources)
+                if clipped:
+                    self.truncated = True
+                    self.proxy_chunks.append((cx,cz))
+                    del payload, verts, faces, colors
+                    for part in preview_surface(self.reader,cx,cz,self.origin,low,high,budget):
+                        if part is not None:
+                            verts,faces,colors,_ = part
+                        yield
+                    textured = False
+                if faces:
+                    mesh = bpy.data.meshes.new('MCenv preview chunk')
+                    self.meshes.append(mesh)
+                    mesh.from_pydata(verts,[],faces)
+                    if textured:
+                        slots, indices, uv_coords = {}, [], []
+                        for texture,state,tint,uv in colors:
+                            mat = self.material(texture,state,tint)
+                            if mat.name not in slots:
+                                slots[mat.name] = len(slots)
+                                mesh.materials.append(mat)
+                            indices.append(slots[mat.name])
+                            uv_coords.extend(v for pair in uv for v in pair)
+                        mesh.polygons.foreach_set('material_index',indices)
+                        layer = mesh.uv_layers.new(name='UVMap')
+                        layer.data.foreach_set('uv',uv_coords)
+                    else:
+                        for mat in self.materials[:len(COLORS)]: mesh.materials.append(mat)
+                        mesh.polygons.foreach_set('material_index', colors)
+                    mesh.update()
+                    obj = bpy.data.objects.new('Preview %d,%d' % (cx,cz),mesh)
+                    self.objects.append(obj)
+                    self.scene.collection.objects.link(obj)
+                    obj['mcenv_surface_proxy'] = clipped
+                    self.faces += len(faces)
+                yield
             except (OSError, ValueError, zlib.error) as exc:
                 self.errors.append('Chunk %d,%d: %s\n%s' % (cx,cz,exc,traceback.format_exc()))
             self.loaded += 1
             s.status = 'Preview %d/%d chunks | %d faces' % (self.loaded,len(chunk_coords),self.faces)
             yield
-        suffix = ' | LIMIT: reduce radius / Y range' if self.truncated else ''
+        suffix = (' | %d SURFACE PROXIES: raise budget / reduce radius or Y range' % len(self.proxy_chunks)) if self.truncated else ''
         if self.errors: suffix += ' | %d warnings (see report)' % len(self.errors)
         if not self.faces: suffix += ' | No blocks here: change center / dimension / Y range'
         if self.missing_textures: suffix += ' | %d missing textures' % len(self.missing_textures)
         s.status = 'Preview ready: %d faces%s' % (self.faces,suffix)
-        if self.errors:
+        if self.errors or self.proxy_chunks or self.missing_textures or (self.resources and self.resources.missing):
             from .world_import import make_report
-            make_report('MCenv preview read errors',self.errors)
+            lines = list(self.errors)
+            lines.extend('Surface-only approximate proxy at chunk %d,%d (budget reached; caves are NOT shown)' % c for c in self.proxy_chunks)
+            lines.extend('Missing texture: ' + t for t in sorted(self.missing_textures))
+            if self.resources:
+                lines.extend('Missing/unsupported model: ' + t for t in sorted(self.resources.missing))
+            make_report('MCenv preview diagnostics',lines)
 
     def pump(self):
         """Run work independent of keyboard focus and window event delivery."""
@@ -730,13 +790,20 @@ class MCENV_PT_world_preview(bpy.types.Panel):
         row = box.row(align=True)
         for axis in ('x','y','z'): row.prop(s,'preview_'+axis,text=axis.upper())
         box.prop(s,'preview_radius')
+        box.prop(s,'preview_face_limit')
+        box.prop(s,'preview_textures')
+        if s.preview_textures:
+            box.prop(s,'preview_shading')
         row = box.row(align=True); row.prop(s,'preview_low'); row.prop(s,'preview_high')
         action_button(box,'RELOAD','Load at coordinates','FILE_REFRESH')
         action_button(box,'VIEW','Load around view (P)','VIEW_PAN')
         row = box.row(align=True)
         action_button(row,'PLAYER','Player / spawn')
         action_button(row,'SPAWN','World spawn')
-        box.label(text='Only generated chunks are shown.')
+        if p.proxy_chunks:
+            box.label(text='Surface proxies: caves/details omitted!', icon='ERROR')
+            box.label(text='Raise budget, then Load at coordinates.')
+        box.label(text='Only generated chunks in radius are shown.')
         box.label(text='Preview: local textured models.' if p.resources else 'Preview: approximate colored cubes.')
         for i in range(0,len(s.status),42): layout.label(text=s.status[i:i+42])
 
