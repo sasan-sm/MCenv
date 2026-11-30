@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import importlib.util
+import json
+import os
+import zipfile
 from pathlib import Path
 import struct
 import sys
@@ -129,6 +132,72 @@ class DataTests(unittest.TestCase):
             self.assertEqual(len(r.faces(missing)),6); self.assertFalse(r.opaque(missing))
             self.assertIn('minecraft:unknown',r.missing)
             r.close()
+
+    def test_default_properties_restore_missing_state_values(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = create_resources(Path(temp)/'resources.zip')
+            with zipfile.ZipFile(path, 'a') as z:
+                z.writestr('assets/minecraft/blockstates/grass_block.json', json.dumps({'variants':{
+                    'snowy=false':{'model':'minecraft:block/grass_block'},
+                    'snowy=true':{'model':'minecraft:block/stone'}}}))
+                z.writestr('assets/minecraft/blockstates/oak_log.json', json.dumps({'variants':{
+                    'axis=x':{'model':'minecraft:block/stone', 'x':90},
+                    'axis=y':{'model':'minecraft:block/stone'},
+                    'axis=z':{'model':'minecraft:block/stone', 'z':90}}}))
+            with_resources = m.Resources(path)
+            try:
+                self.assertEqual(len(with_resources.faces(('minecraft:grass_block', ()))), 6)
+                self.assertTrue(with_resources.opaque(('minecraft:grass_block', ())))
+                self.assertEqual(with_resources.variants(('minecraft:oak_log', ()))[0].get('x',0), 0)
+                props = with_resources.properties(('minecraft:oak_log', (('axis','z'),)))
+                self.assertEqual(props['axis'], 'z')
+                self.assertEqual(with_resources.properties(('mod:oak_log', ())), {})
+                self.assertNotIn('minecraft:grass_block', with_resources.missing)
+            finally: with_resources.close()
+
+    def test_texture_sprite_objects_aliases_and_cycles(self):
+        r = m.Resources()
+        tx = {'all':{'sprite':'minecraft:block/glass','force_translucent':True},
+              'side':'#all', 'a':'#b', 'b':'#a'}
+        self.assertEqual(r.resolve_texture('#side',tx), 'minecraft:block/glass')
+        self.assertEqual(r.resolve_texture('all',tx), 'minecraft:block/glass')
+        self.assertEqual(r.resolve_texture({'sprite':'block/stone'},tx), 'minecraft:block/stone')
+        self.assertEqual(r.resolve_texture('#a',tx), '')
+        self.assertEqual(r.resolve_texture('#missing',tx), '')
+        self.assertEqual(r.resolve_texture(None,tx), '')
+        self.assertEqual(r.resolve_texture('block/stone',tx), 'minecraft:block/stone')
+
+    def test_grouping_keys_ignore_orientation_but_keep_id_and_texture_sets(self):
+        f = [((),(), 'minecraft:block/stone', 'up', False)]
+        self.assertEqual(m.block_group_key(('minecraft:stone',()),f),
+                         m.block_group_key(('minecraft:stone',(('facing','north'),)),f))
+        self.assertNotEqual(m.block_group_key(('minecraft:stone',()),f),
+                            m.block_group_key(('minecraft:andesite',()),f))
+        self.assertNotEqual(m.block_group_key(('minecraft:stone',()),f),
+                            m.block_group_key(('minecraft:stone',()), [((),(),'minecraft:block/dirt',None,False)]))
+        self.assertNotEqual(m.material_key('same',('minecraft:grass_block',()),True),
+                            m.material_key('same',('minecraft:oak_leaves',()),True))
+
+    @unittest.skipUnless(os.environ.get('MCENV_TEST_CLIENT'), 'Set MCENV_TEST_CLIENT to audit a real 26.3 client JAR')
+    def test_real_client_default_models_and_textures(self):
+        r = m.Resources(os.environ['MCENV_TEST_CLIENT'])
+        try:
+            count = 0
+            for path in r.archive.namelist():
+                if not path.startswith('assets/minecraft/blockstates/') or not path.endswith('.json'):
+                    continue
+                block = 'minecraft:' + path.rsplit('/',1)[-1][:-5]
+                for face in r.faces((block,())):
+                    if face[2]:
+                        self.assertIsNotNone(r.read(m.resource_path(face[2], 'textures', '.png')), (block, face[2]))
+                count += 1
+            self.assertGreater(count, 1200)
+            for name in ('grass_block','oak_log','vine','glass','glass_pane','redstone_wire','heavy_core'):
+                self.assertNotIn('minecraft:'+name, r.missing)
+                self.assertTrue(r.faces(('minecraft:'+name,())))
+            self.assertTrue(r.opaque(('minecraft:grass_block',())))
+            self.assertFalse(r.opaque(d.AIR))
+        finally: r.close()
 
     def test_multipart_matching_and_coordinate_handedness(self):
         self.assertTrue(m.Resources.matches({'OR':[{'axis':'x|y'},{'powered':'true'}]},{'axis':'y'}))

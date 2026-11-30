@@ -125,6 +125,31 @@ class PreviewTests(unittest.TestCase):
             finally:
                 assets.close()
 
+    def test_surface_proxy_covers_all_columns_at_budget(self):
+        with tempfile.TemporaryDirectory() as t:
+            blocks = {(x,-32+(x+z)%64,z):'minecraft:stone' for x in range(16) for z in range(16)}
+            reader = d.WorldReader(create_world(t,blocks))
+            for budget in (256, 1280, 40000):
+                data = next(v for v in p.preview_surface(reader,0,0,(0,0,0),-64,319,budget) if v is not None)
+                verts,faces,colors,clipped = data
+                self.assertLessEqual(len(faces),budget)
+                self.assertFalse(clipped)
+                tops = [face for face in faces if len({verts[i][2] for i in face}) == 1]
+                self.assertEqual(len(tops),256)
+                self.assertEqual(len(colors),len(faces))
+
+    def test_fluid_internal_faces_culled_in_textured_preview(self):
+        class Fluids:
+            def __init__(self): self.base = m.Resources()
+            def faces(self, state):
+                return [(points,((0,0),(1,0),(1,1),(0,1)),'minecraft:block/water_still',direction,True)
+                        for direction,points in m.FACE_VERTICES.items()]
+            def occludes(self, state, neighbor): return self.base.occludes(state,neighbor)
+        with tempfile.TemporaryDirectory() as t:
+            reader = d.WorldReader(create_world(t,{(0,0,0):'minecraft:water',(1,0,0):'minecraft:water'}))
+            data = next(v for v in p.preview_chunk(reader,0,0,(0,0,0),-64,319,100,Fluids()) if v is not None)
+            self.assertEqual(len(data[1]),10)
+
     def test_modern_dimension_layout(self):
         with tempfile.TemporaryDirectory() as t:
             world = create_world(t,{(0,0,0):'minecraft:stone'})

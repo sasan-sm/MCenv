@@ -4,6 +4,8 @@ from pathlib import Path
 import sys
 import tempfile
 import importlib.util
+import os
+import json
 from types import SimpleNamespace
 
 import bpy
@@ -28,8 +30,9 @@ def import_collections():
 
 addon.register()
 check(bpy.types.MCENV_PT_sidebar.bl_category == 'MCenv','N-sidebar registered')
-check(bpy.context.scene.mcenv_world.mode == 'CHUNKS','Default optimized mode')
+check(bpy.context.scene.mcenv_world.mode == 'TYPES','Default groups by block ID and textures')
 s = bpy.context.scene.mcenv_world
+s.mode = 'CHUNKS'  # Existing legacy chunk-mode regression coverage.
 
 with tempfile.TemporaryDirectory(prefix='mcenv_test_') as temp:
     root=Path(temp)
@@ -96,6 +99,68 @@ with tempfile.TemporaryDirectory(prefix='mcenv_test_') as temp:
     for _ in session.run(): pass
     check(sum(len(o.data.polygons) for o in session.collection.objects)==6,'Selection cut capped')
     session.close(rollback=True)
+
+    # Group by block ID + texture set across the WHOLE selection, not by chunk.
+    s.folder=str(create_world(root/'grouped',{(0,0,0):'minecraft:stone',
+        (16,0,0):'minecraft:stone',(1,0,0):'minecraft:grass_block'}))
+    s.mode='TYPES'; s.min_x=0; s.max_x=16
+    session=ImportSession(bpy.context)
+    try:
+        for _ in session.run(): pass
+        objs=list(session.collection.objects)
+        check(len(objs)==2,'Two block types, not two regional chunk meshes')
+        by_id={o['mcenv_block']:o for o in objs}
+        stone=by_id['minecraft:stone']
+        check(max(v.co.x for v in stone.data.vertices)>16,'One stone object spans both chunks')
+        check(len(stone.data.polygons)==11,'Stone group excludes grass and retains cross-boundary culling')
+        check(sum(len(o.data.polygons) for o in objs)==16,'Grouped mesh retains all visible geometry')
+        check(all(o['mcenv_grouping']=='BLOCK_ID_TEXTURES' for o in objs),'Grouping metadata preserved')
+        check(stone.data.materials[0] != by_id['minecraft:grass_block'].data.materials[0],
+              'Different IDs/tint kinds are not conflated even with the same source image')
+        check(len(session.images)==1,'Same image packed once across tinted and untinted materials')
+    finally: session.close(rollback=True)
+
+    # Fair preview budget never stops after the first costly chunk.
+    from importlib import import_module
+    preview_data=import_module(addon.__name__+'.preview_data')
+    dense={(x,y,z):'minecraft:stone' for x in range(16) for y in range(16) for z in range(16)
+           if (x+y+z)%2==0}
+    dense[(32,0,0)]='minecraft:stone'
+    preview_world=create_world(root/'preview_budget',dense)
+    s.preview_radius=2; s.preview_face_limit=50000
+    s.preview_x=s.preview_y=s.preview_z=0
+    reader=addon.world_import.WorldReader(preview_world)
+    p=addon.world_preview.PreviewSession(bpy.context,reader)
+    p.scene=bpy.data.scenes.new('Test bounded preview')
+    for color in preview_data.COLORS:
+        mat=bpy.data.materials.new('Test proxy color'); mat.diffuse_color=color; p.materials.append(mat)
+    try:
+        for _ in p.generate(): pass
+        check(p.loaded==25,'All requested chunks attempted despite early face overflow')
+        check(p.proxy_chunks==[(0,0)],'Over-budget chunk explicitly marked as surface-only proxy')
+        check(any(o.name.startswith('Preview 2,0') for o in p.objects),'Far chunk is not omitted')
+        check(p.faces<=s.preview_face_limit,'Total preview stays inside configured face budget')
+        check('SURFACE PROXIES' in s.status,'Approximate LOD disclosed in preview status')
+    finally: p.close(False)
+    s.preview_face_limit=1000000
+
+    # Real local client: default-state models, structured textures and packed images.
+    if os.environ.get('MCENV_TEST_CLIENT'):
+        real_blocks={(i*2,0,0):'minecraft:'+name for i,name in enumerate(
+            ('grass_block','oak_log','vine','glass','redstone_wire','heavy_core'))}
+        s.folder=str(create_world(root/'real_assets',real_blocks,version=5009,palette_format='strings'))
+        s.resources=os.environ['MCENV_TEST_CLIENT']; s.mode='TYPES'
+        s.min_x=s.min_y=s.min_z=0; s.max_x=12; s.max_y=s.max_z=0
+        session=ImportSession(bpy.context)
+        try:
+            for _ in session.run(): pass
+            check(not session.resources.missing,'Real 26.3 blocks resolve models without explicit properties')
+            check(not session.missing_textures,'No missing textures with real 26.3 assets')
+            check(all(mat.node_tree.nodes.get('Principled BSDF').inputs['Base Color'].is_linked
+                      for mat in session.materials),'Every tested real material has its texture connected')
+            check(all(image.packed_file for image in session.images),'Real client images packed after extraction')
+        finally: session.close(rollback=True)
+        s.resources=str(resources)
 
     # A cancelled/failed import never changes existing geometry.
     s.folder=str(world); s.min_x=0; s.max_x=1; s.mode='BLOCKS'
