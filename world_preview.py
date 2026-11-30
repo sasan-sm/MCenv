@@ -265,8 +265,8 @@ class PreviewSession:
         s = self.s
         low,high = s.preview_low,s.preview_high
         if low > high: raise WorldError('Preview Min Y must be <= Max Y')
-        coords = chunk_order(s.preview_x,s.preview_z,s.preview_radius)
-        for cx,cz in coords:
+        chunk_coords = chunk_order(s.preview_x,s.preview_z,s.preview_radius)
+        for cx,cz in chunk_coords:
             if self.faces >= 160000:
                 self.truncated = True
                 break
@@ -280,17 +280,17 @@ class PreviewSession:
                             self.meshes.append(mesh)
                             mesh.from_pydata(verts,[],faces)
                             if self.resources:
-                                slots, indices, coords = {}, [], []
+                                slots, indices, uv_coords = {}, [], []
                                 for texture,state,tint,uv in colors:
                                     mat = self.material(texture,state,tint)
                                     if mat.name not in slots:
                                         slots[mat.name] = len(slots)
                                         mesh.materials.append(mat)
                                     indices.append(slots[mat.name])
-                                    coords.extend(v for pair in uv for v in pair)
+                                    uv_coords.extend(v for pair in uv for v in pair)
                                 mesh.polygons.foreach_set('material_index',indices)
                                 layer = mesh.uv_layers.new(name='UVMap')
-                                layer.data.foreach_set('uv',coords)
+                                layer.data.foreach_set('uv',uv_coords)
                             else:
                                 for mat in self.materials: mesh.materials.append(mat)
                                 mesh.polygons.foreach_set('material_index', colors)
@@ -301,9 +301,9 @@ class PreviewSession:
                             self.faces += len(faces)
                     yield
             except (OSError, ValueError, zlib.error) as exc:
-                self.errors.append('Chunk %d,%d: %s' % (cx,cz,exc))
+                self.errors.append('Chunk %d,%d: %s\n%s' % (cx,cz,exc,traceback.format_exc()))
             self.loaded += 1
-            s.status = 'Preview %d/%d chunks | %d faces' % (self.loaded,len(coords),self.faces)
+            s.status = 'Preview %d/%d chunks | %d faces' % (self.loaded,len(chunk_coords),self.faces)
             yield
         suffix = ' | LIMIT: reduce radius / Y range' if self.truncated else ''
         if self.errors: suffix += ' | %d warnings (see report)' % len(self.errors)
