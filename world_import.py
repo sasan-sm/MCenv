@@ -16,7 +16,7 @@ from bpy.props import (StringProperty, IntProperty, BoolProperty, EnumProperty,
 from bpy_extras.io_utils import ImportHelper
 
 from .world_data import WorldReader, WorldError, minecraft_home, list_worlds, AIR_NAMES, AIR
-from .world_models import Resources, DIRECTIONS, blender_position
+from .world_models import Resources, DIRECTIONS, blender_position, material_key, tint_kind, block_group_key
 
 _ACTIVE = None
 
@@ -34,7 +34,7 @@ class MCENV_WorldSettings(bpy.types.PropertyGroup):
     folder: StringProperty(name='World folder', subtype='DIR_PATH', description='Java save containing level.dat; overrides the list when non-empty')
     resources: StringProperty(name='Client JAR / resources', subtype='FILE_PATH', description='Local Minecraft client JAR, resource ZIP, or directory containing assets; required for real textures/models')
     dimension: EnumProperty(name='Dimension', items=[('OVERWORLD','Overworld',''),('NETHER','Nether',''),('END','The End','')])
-    mode: EnumProperty(name='Geometry', items=[('CHUNKS','Optimized scene','One surface mesh per chunk; hidden faces removed'),('BLOCKS','Independent blocks','Separate movable object per block; shared model meshes, no hidden-face removal')])
+    mode: EnumProperty(name='Geometry', default='TYPES', items=[('TYPES','By block ID + textures','One selectable surface object per block ID and texture set across the entire selection; hidden faces removed'),('CHUNKS','By chunk (legacy)','One surface mesh per chunk; selection is regional, not by block type'),('BLOCKS','Independent blocks','Separate movable object per block; shared model meshes, no hidden-face removal')])
     min_x: IntProperty(name='Min X', default=0)
     max_x: IntProperty(name='Max X', default=15)
     min_y: IntProperty(name='Min Y', default=48, min=-2048, max=2047)
@@ -47,7 +47,9 @@ class MCENV_WorldSettings(bpy.types.PropertyGroup):
     environment: BoolProperty(name='Create / synchronize MCenv environment', default=False)
     status: StringProperty(default='Choose a world, then set a small import area.')
     preview_textures: BoolProperty(name='Textured model preview (uses client JAR)', default=True, description='Use local block models and textures; falls back to colored cubes without assets')
-    preview_radius: IntProperty(name='Preview radius (chunks)', default=2, min=1, max=6, description='Loads (2r+1) squared chunks; preview has a 160,000 face safety limit')
+    preview_shading: EnumProperty(name='Textured viewport', default='MATERIAL', items=[('MATERIAL','Material Preview (alpha + tint)','Evaluate material shaders; requires more GPU memory'),('SOLID','Fast solid textures','Lower GPU memory; does not evaluate tint, alpha overlays or animation UV mapping')])
+    preview_radius: IntProperty(name='Preview radius (chunks)', default=2, min=1, max=6, description='Loads all (2r+1) squared chunks around the center, not the entire saved world')
+    preview_face_limit: IntProperty(name='Preview face budget', default=1000000, min=50000, max=2000000, description='Shared fairly across all requested chunks; over-budget chunks use a labeled surface proxy instead of partial vertical strips')
     preview_x: IntProperty(name='Center X', default=0)
     preview_y: IntProperty(name='Center Y', default=64, min=-2048, max=2047)
     preview_z: IntProperty(name='Center Z', default=0)
@@ -194,7 +196,7 @@ class ImportSession:
         self.collection['mcenv_bounds_xyz'] = list(self.bounds)
         self.collection['mcenv_geometry'] = self.mode
         self.meshes, self.materials, self.images = [], [], []
-        self.material_cache, self.block_meshes = {}, {}
+        self.material_cache, self.block_meshes, self.image_cache = {}, {}, {}
         self.objects, self.blocks, self.faces = 0, 0, 0
         self.missing_textures = set()
         self.coords = [(x,z) for z in range(s.min_z//16, s.max_z//16+1) for x in range(s.min_x//16, s.max_x//16+1)]
@@ -211,7 +213,7 @@ class ImportSession:
 
     def material(self, texture, state, tint):
         # Untinted stone can share across states; fallback colors remain identifiable.
-        key = (texture or state[0], tint)
+        key = material_key(texture, state, tint)
         if key in self.material_cache:
             return self.material_cache[key]
         label = texture.split('/')[-1] if texture else state[0].split(':')[-1] + ' [fallback]'
@@ -227,7 +229,10 @@ class ImportSession:
         shader.inputs['Base Color'].default_value = (0.7,0.08,0.7,1)
         mat.diffuse_color = (0.7,0.08,0.7,1)
         image = None
-        if texture:
+        image_cache = getattr(self, 'image_cache', {})
+        if texture in image_cache:
+            image = image_cache[texture]
+        elif texture:
             from .world_models import resource_path
             path = resource_path(texture, 'textures', '.png')
             raw = self.resources.read(path)
@@ -240,6 +245,7 @@ class ImportSession:
                     self.images.append(image)
                     image.pack()
                     image.filepath = '//MCenv_textures/' + label + '.png'
+                    image_cache[texture] = image
             else:
                 self.missing_textures.add(texture)
         if image:
@@ -257,10 +263,7 @@ class ImportSession:
             output = tex.outputs['Color']
             if tint:
                 color = nodes.new('ShaderNodeRGB'); color.label = 'MCenv biome tint'
-                name = state[0].split(':')[-1]
-                kind = ('water' if 'water' in name else 'spruce' if 'spruce_leaves' in name else
-                        'birch' if 'birch_leaves' in name else 'dry_foliage' if 'leaf_litter' in name else
-                        'foliage' if 'leaves' in name or 'vine' in name else 'grass')
+                kind = tint_kind(state, tint)
                 for channel in range(3):
                     driver = color.outputs[0].driver_add('default_value', channel).driver
                     var = driver.variables.new(); var.name = 'tint'; var.type = 'SINGLE_PROP'
@@ -288,7 +291,7 @@ class ImportSession:
                     vertices.append(point)
                 face_indices.append(vertex_map[point])
             faces.append(face_indices); uvs.extend(coords)
-            key = (texture or state[0], tint)
+            key = material_key(texture, state, tint)
             if key not in material_map:
                 material_map[key] = len(materials)
                 materials.append(self.material(texture, state, tint))
@@ -312,6 +315,7 @@ class ImportSession:
         return obj
 
     def run(self):
+        groups, group_keys = {}, {}
         for cx, cz in self.coords:
             records = []
             for pos, state in self.reader.blocks(cx, cz, self.bounds):
@@ -330,18 +334,21 @@ class ImportSession:
                     obj['mcenv_state'] = json.dumps(dict(state[1]), sort_keys=True)
                     obj['mcenv_xyz'] = list(pos)
                 else:
+                    if self.mode == 'TYPES' and state not in group_keys:
+                        group_keys[state] = block_group_key(state, model_faces)
                     for face in model_faces:
                         cull = face[3]
                         if cull:
                             neighbor = self.neighbor(pos, cull)
-                            if neighbor[0] not in AIR_NAMES and self.resources.opaque(neighbor):
-                                continue
-                            if neighbor == state and any(t in state[0] for t in ('glass','water','ice')):
+                            if self.resources.occludes(state, neighbor):
                                 continue
                         self.faces += 1
                         if self.faces > self.face_limit:
                             raise WorldError('Face limit exceeded; reduce the selected area')
-                        records.append((pos,state,face))
+                        if self.mode == 'TYPES':
+                            groups.setdefault(group_keys[state], []).append((pos,state,face))
+                        else:
+                            records.append((pos,state,face))
                 if self.blocks % 128 == 0:
                     yield
             if records:
@@ -350,8 +357,21 @@ class ImportSession:
                 obj['mcenv_chunk_xz'] = [cx,cz]
             self.finished_chunks += 1
             yield
+        while groups:
+            key = next(iter(groups))
+            records = groups.pop(key)
+            block_id, textures = key
+            states = sorted({state for pos,state,face in records})
+            mesh = self.build_mesh('MCenv · ' + block_id.split(':')[-1], records)
+            obj = self.object(mesh.name, mesh)
+            obj['mcenv_block'] = block_id
+            obj['mcenv_texture_set'] = json.dumps(textures)
+            obj['mcenv_states'] = json.dumps([self.resources.properties(state) for state in states], sort_keys=True)
+            obj['mcenv_grouping'] = 'BLOCK_ID_TEXTURES'
+            del records
+            yield
         if not self.objects:
-            raise WorldError('No blocks found in the selected area. Check coordinates, height and dimension.')
+            raise WorldError('No visible blocks found in the selected area. Check coordinates, height and dimension.')
 
     def close(self, rollback=False):
         if self.closed:
@@ -603,6 +623,8 @@ class MCENV_PT_sidebar(bpy.types.Panel):
             layout.label(text='No JAR: magenta cube preview only.',icon='ERROR')
         layout.label(text='Use the matching local client JAR.',icon='INFO')
         layout.prop(s,'mode')
+        if s.mode == 'TYPES':
+            layout.label(text='Same ID + texture set selects across chunks.', icon='INFO')
         layout.prop(s,'center')
         if s.mode == 'BLOCKS':
             layout.prop(s,'object_limit')
