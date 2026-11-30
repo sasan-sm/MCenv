@@ -8,6 +8,39 @@ import json
 import math
 from pathlib import Path, PurePosixPath
 import zipfile
+from functools import lru_cache
+
+
+@lru_cache(maxsize=1)
+def block_defaults():
+    """26.3 saves omit default properties, including inside properties compounds.
+
+    Values are factual vanilla registry metadata (source pinned in the JSON).
+    Never guess defaults for unknown/modded blocks from variant ordering.
+    """
+    return json.loads(Path(__file__).with_name('block_defaults.json').read_text(encoding='utf-8'))['blocks']
+
+
+def tint_kind(state, tint):
+    if not tint:
+        return ''
+    name = state[0].split(':')[-1]
+    return ('water' if 'water' in name else 'spruce' if 'spruce_leaves' in name else
+            'birch' if 'birch_leaves' in name else 'dry_foliage' if 'leaf_litter' in name else
+            'foliage' if 'leaves' in name or 'vine' in name else 'grass')
+
+
+def material_key(texture, state, tint):
+    return (texture or state[0], tint_kind(state, tint))
+
+
+def block_group_key(state, faces):
+    """Group all states of a block ID with the same complete texture/tint set.
+
+    Position, chunk and orientation are deliberately not part of the key.
+    A multi-material grass block stays intact rather than splitting per face.
+    """
+    return state[0], tuple(sorted({material_key(f[2], state, f[4]) for f in faces}))
 
 # Outward winding in Minecraft XYZ; Blender conversion is (x, -z, y).
 FACE_VERTICES = {
@@ -80,7 +113,11 @@ class Resources:
             return self.model_cache[name]
         if name in chain or len(chain) > 32:
             raise ValueError('Cyclic/overdeep model inheritance: ' + name)
+        if name in ('builtin/entity', 'minecraft:builtin/entity'):
+            return {'_mcenv_builtin': True}
         own = self.json(resource_path(name, 'models'))
+        if not own:
+            return {'_mcenv_missing': True}
         inherited = self.model(own['parent'], chain + (name,)) if 'parent' in own else {}
         result = dict(inherited)
         result.update(own)
@@ -96,9 +133,14 @@ class Resources:
             return all(Resources.matches(item, props) for item in when['AND'])
         return all(str(props.get(key, '')) in str(value).split('|') for key, value in when.items())
 
+    def properties(self, state):
+        props = dict(block_defaults().get(state[0], {}))
+        props.update(state[1])
+        return props
+
     def variants(self, state):
         name, values = state
-        props = dict(values)
+        props = self.properties(state)
         definition = self.json(resource_path(name, 'blockstates'))
         result = []
         for selector, models in definition.get('variants', {}).items():
@@ -124,6 +166,27 @@ class Resources:
             v[b] /= ca
         return tuple(v[i] + origin[i] for i in range(3))
 
+    def resolve_texture(self, reference, textures):
+        """Legacy strings, 26.3 sprite objects and chained texture variables."""
+        seen = set()
+        for _ in range(32):
+            if isinstance(reference, dict):
+                reference = reference.get('sprite', '')
+                continue
+            if not isinstance(reference, str) or not reference:
+                return ''
+            key = reference[1:] if reference.startswith('#') else reference
+            if reference.startswith('#') or key in textures:
+                if key in seen:
+                    self.warnings.add('Cyclic texture variable: ' + key)
+                    return ''
+                seen.add(key)
+                reference = textures.get(key, '')
+                continue
+            return reference if ':' in reference else 'minecraft:' + reference
+        self.warnings.add('Overdeep texture reference')
+        return ''
+
     def faces(self, state):
         if state in self.faces_cache:
             return self.faces_cache[state]
@@ -136,8 +199,10 @@ class Resources:
                 result = [(points, ((0,0),(1,0),(1,1),(0,1)), texture, direction, fluid == 'water')
                           for direction, points in FACE_VERTICES.items()]
         variants = [] if result else self.variants(state)
+        models = []
         for variant in variants:
             model = self.model(variant['model'])
+            models.append(model)
             if variant.get('uvlock'):
                 self.warnings.add('UV lock is approximated on rotated models')
             textures = model.get('textures', {})
@@ -159,13 +224,7 @@ class Resources:
                                 normal = self.rotate(normal, axis, -variant[axis], (0,0,0))
                     if normal:
                         cull = next((key for key, value in DIRECTIONS.items() if value == tuple(round(v) for v in normal)), None)
-                    texture = face.get('texture', '')
-                    for _ in range(32):
-                        if not texture.startswith('#'):
-                            break
-                        texture = textures.get(texture[1:], '')
-                    if texture.startswith('#'):
-                        texture = ''
+                    texture = self.resolve_texture(face.get('texture', ''), textures)
                     uv = face.get('uv')
                     if uv is None:
                         x0,y0,z0 = (v*16 for v in lo)
@@ -178,6 +237,10 @@ class Resources:
                     turns = (face.get('rotation', 0) // 90) % 4
                     coords = coords[turns:] + coords[:turns]
                     result.append((tuple(points), tuple(coords), texture, cull, 'tintindex' in face))
+        if not result and models and all(not m.get('_mcenv_missing') and not m.get('_mcenv_builtin') for m in models):
+            # Explicit empty models (e.g. invisible blocks) must stay empty.
+            self.faces_cache[state] = ()
+            return ()
         if not result:
             self.missing.add(state[0])
             result = [(points, ((0,0),(1,0),(1,1),(0,1)), '', direction, False)
@@ -185,12 +248,26 @@ class Resources:
         self.faces_cache[state] = tuple(result)
         return self.faces_cache[state]
 
+    def occludes(self, state, neighbor):
+        """Same visibility rules for the final mesh and the browser."""
+        if self.opaque(neighbor):
+            return True
+        if state[0] != neighbor[0]:
+            return False
+        name = state[0].split(':')[-1]
+        if name in ('water', 'lava'):
+            return True  # Fluids currently use full-cube geometry.
+        return (any(token in name for token in ('glass', 'ice')) and
+                self.properties(state) == self.properties(neighbor))
+
     def opaque(self, state):
         if state not in self.opacity_cache:
             self.opacity_cache[state] = self._opaque(state)
         return self.opacity_cache[state]
 
     def _opaque(self, state):
+        if state[0] in ('minecraft:air', 'minecraft:cave_air', 'minecraft:void_air', 'minecraft:structure_void'):
+            return False
         name = state[0].split(':')[-1]
         # Never cull against approximated or translucent models.
         if any(token in name for token in ('glass','leaves','water','lava','ice','slime','honey','barrier')):
