@@ -98,6 +98,34 @@ def read_level(path):
     return root.get('Data', root)
 
 
+def read_world_info(folder):
+    """Single-player level.dat first, then newest saved player (server saves).
+
+    Match Mine-imator's fallback; annotate the source rather than imply that
+    multiplayer has a uniquely identifiable 'current' character.
+    """
+    folder = Path(folder)
+    info = read_level(folder / 'level.dat')
+    if isinstance(info.get('Player'), dict) and info['Player'].get('Pos'):
+        info['_mcenv_player_source'] = 'level.dat / Player'
+        return info
+    for directory in (folder / 'playerdata', folder / 'players' / 'data'):
+        if not directory.is_dir():
+            continue
+        files = sorted((p for p in directory.glob('*.dat') if p.is_file() and not p.is_symlink()),
+                       key=lambda p: p.stat().st_mtime, reverse=True)
+        for path in files:
+            try:
+                player = read_level(path)
+                if isinstance(player.get('Pos'), (list, tuple)) and len(player['Pos']) == 3:
+                    info['Player'] = player
+                    info['_mcenv_player_source'] = 'Newest saved player: ' + path.stem
+                    return info
+            except (OSError, ValueError, zlib.error):
+                continue
+    return info
+
+
 def minecraft_home():
     if sys.platform == 'win32':
         return Path(os.environ.get('APPDATA', str(Path.home() / 'AppData/Roaming'))) / '.minecraft'
@@ -189,7 +217,7 @@ class WorldReader:
             raise WorldError('Bedrock/LevelDB is not supported. Select a Java Edition save.')
         if not (self.folder / 'level.dat').is_file():
             raise WorldError('Select a Java world folder containing level.dat')
-        self.info = read_level(self.folder / 'level.dat')
+        self.info = read_world_info(self.folder)
         self.region = self.folder / self.DIMENSIONS[dimension]
         modern = {'OVERWORLD':'overworld','NETHER':'the_nether','END':'the_end'}
         alternate = self.folder / 'dimensions' / 'minecraft' / modern[dimension] / 'region'

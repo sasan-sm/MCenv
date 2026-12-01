@@ -4,7 +4,7 @@
 This is original Python code, not a port/copy of Mine-imator's C++ renderer.
 Without resources colors are approximate; optional local assets provide models/UVs.
 """
-from math import floor
+from math import floor, isfinite
 from .world_data import AIR_NAMES
 from .world_models import FACE_VERTICES, DIRECTIONS, blender_position
 
@@ -28,6 +28,49 @@ def color_index(name):
     if 'end_stone' in name: return 9
     if any(s in name for s in ('stone', 'ore', 'deepslate', 'gravel', 'bedrock', 'andesite', 'tuff')): return 0
     return 10
+
+
+DIMENSIONS = {0:'OVERWORLD', -1:'NETHER', 1:'END', 'minecraft:overworld':'OVERWORLD',
+              'minecraft:the_nether':'NETHER', 'minecraft:the_end':'END'}
+
+
+def anchor_position(info, dimension, anchor):
+    """Explicit navigation must never silently turn a missing player into spawn."""
+    player = info.get('Player') or {}
+    if anchor == 'PLAYER':
+        if DIMENSIONS.get(player.get('Dimension', 'minecraft:overworld')) != dimension:
+            raise ValueError('Player is in another dimension; choose that dimension first.')
+        pos = player.get('Pos')
+    elif anchor == 'RESPAWN':
+        respawn = player.get('respawn') or {}
+        dim = respawn.get('dimension', player.get('SpawnDimension', 'minecraft:overworld'))
+        if DIMENSIONS.get(dim) != dimension:
+            raise ValueError('Respawn is in another dimension; choose that dimension first.')
+        pos = respawn.get('pos')
+        if pos is None and all('Spawn' + axis in player for axis in 'XYZ'):
+            pos = [player['Spawn' + axis] for axis in 'XYZ']
+    elif anchor == 'SPAWN':
+        if dimension != 'OVERWORLD':
+            raise ValueError('World spawn belongs to the Overworld. Choose Overworld first.')
+        pos = (info.get('spawn') or {}).get('pos')
+        if pos is None and all('Spawn' + axis in info for axis in 'XYZ'):
+            pos = [info['Spawn' + axis] for axis in 'XYZ']
+    else:
+        raise ValueError('Unknown location anchor: ' + anchor)
+    if not isinstance(pos, (list, tuple)) or len(pos) != 3:
+        raise ValueError('No saved %s position found. Save and close Minecraft first.' % anchor.lower())
+    values = tuple(float(v) for v in pos)
+    if not all(isfinite(v) for v in values):
+        raise ValueError('Saved anchor coordinates are not finite.')
+    return tuple(floor(v) for v in values)
+
+
+def centered_bounds(bounds, point):
+    """Keep inclusive box dimensions while moving its center to an anchor."""
+    spans = [max(1, bounds[i+3] - bounds[i] + 1) for i in range(3)]
+    low = [point[i] - spans[i] // 2 for i in range(3)]
+    low[1] = max(-2048, min(low[1], 2048 - spans[1]))
+    return tuple(low) + tuple(low[i] + spans[i] - 1 for i in range(3))
 
 
 def initial_position(info, dimension):
