@@ -95,6 +95,8 @@ class MCENV_OT_world_browser(bpy.types.Operator):
         if s.preview_textures:
             layout.prop(s,'preview_shading')
         layout.label(text='Local JAR: textured models. Without assets: colored cube preview.')
+        layout.prop(s,'start_anchor')
+        layout.prop(s,'texture_pack')
         layout.prop(s,'preview_radius')
         layout.prop(s,'preview_face_limit')
         layout.label(text='Save and close Minecraft before opening the preview.', icon='INFO')
@@ -148,7 +150,9 @@ class PreviewSession:
         self.source = context.scene
         self.reader = reader
         self.original_bounds = tuple(getattr(self.s,k) for k in _BOUND_KEYS)
-        self.origin = initial_position(reader.info, self.s.dimension)
+        from .preview_data import anchor_position
+        self.origin = (initial_position(reader.info, self.s.dimension) if self.s.start_anchor == 'AUTO'
+                       else anchor_position(reader.info, self.s.dimension, self.s.start_anchor))
         self.window = self.area = self.scene = None
         self.meshes, self.objects, self.materials = [], [], []
         self.box = None
@@ -214,7 +218,8 @@ class PreviewSession:
         space.shading.background_color = (.035,.045,.065)
         space.clip_end = 10000
         rv = space.region_3d
-        rv.view_rotation = Quaternion((1,0,0), radians(55)) @ Quaternion((0,0,1), radians(35))
+        # World-space yaw BEFORE local pitch: the previous order rolled Z-up.
+        rv.view_rotation = Quaternion((0,0,1), radians(35)) @ Quaternion((1,0,0), radians(55))
         rv.view_distance = 110
         rv.view_location = (0,0,0)
         rv.view_perspective = 'PERSP'
@@ -234,15 +239,17 @@ class PreviewSession:
         bpy.app.timers.register(self.pump_callback, first_interval=.05)
 
     def configure_shading(self, space):
-        # Workbench TEXTURE ignores tint nodes, alpha overlays and animation UVs.
-        space.shading.type = self.s.preview_shading if self.resources else 'SOLID'
+        # Workbench cannot render per-pixel alpha or layered/tinted Java models.
+        # Old SOLID preferences migrate to a faithful material preview, not a
+        # silently broken approximation. Colored proxies remain genuine SOLID.
+        space.shading.type = 'MATERIAL' if self.resources else 'SOLID'
         space.shading.color_type = 'TEXTURE' if self.resources else 'MATERIAL'
         space.shading.use_scene_world = False
         space.shading.use_scene_lights = False
 
     def configure_resources(self):
         from .world_models import Resources
-        config = (self.s.resources, self.s.preview_textures)
+        config = (self.s.resources, self.s.texture_pack, self.s.preview_textures)
         if config == self.resource_config:
             return
         self.resource_config = config
@@ -264,7 +271,8 @@ class PreviewSession:
         # A stale JAR path must not prevent the world browser from opening.
         if self.s.resources and self.s.preview_textures:
             try:
-                self.resources = Resources(bpy.path.abspath(self.s.resources))
+                self.resources = Resources(bpy.path.abspath(self.s.texture_pack) if self.s.texture_pack else bpy.path.abspath(self.s.resources),
+                                           bpy.path.abspath(self.s.resources) if self.s.texture_pack else '')
                 from .world_import import sync_native_tints
                 sync_native_tints(self.source)
             except Exception as exc:
@@ -414,14 +422,26 @@ class PreviewSession:
                 self.s.status = 'Invalid/too large box: Min <= Max, <=4 million cells and <=4096 chunks.'
             else:
                 self.close(True)
-        elif action in {'RELOAD','VIEW','SPAWN','PLAYER'}:
+        elif action == 'RESET':
+            rv = self.area.spaces.active.region_3d
+            rv.view_rotation = Quaternion((0,0,1), radians(35)) @ Quaternion((1,0,0), radians(55))
+            rv.view_perspective = 'PERSP'
+        elif action in {'RELOAD','VIEW','SPAWN','PLAYER','RESPAWN'}:
             if action == 'VIEW':
                 v = self.area.spaces.active.region_3d.view_location
                 self.s.preview_x,self.s.preview_y,self.s.preview_z = picked_block(v,(0,0,0),self.origin)
-            elif action in {'SPAWN','PLAYER'}:
-                info = dict(self.reader.info)
-                if action == 'SPAWN': info.pop('Player',None)
-                self.s.preview_x,self.s.preview_y,self.s.preview_z = initial_position(info,self.s.dimension)
+            elif action in {'SPAWN','PLAYER','RESPAWN'}:
+                from .preview_data import anchor_position, centered_bounds
+                try:
+                    point = anchor_position(self.reader.info, self.s.dimension, action)
+                except (ValueError, TypeError) as exc:
+                    self.s.status = str(exc)
+                    return
+                self.s.preview_x,self.s.preview_y,self.s.preview_z = point
+                bounds = centered_bounds(tuple(getattr(self.s, k) for k in _BOUND_KEYS), point)
+                for key, value in zip(_BOUND_KEYS, bounds):
+                    setattr(self.s, key, value)
+                self.update_box()
             self.preview_failure = False
             self.start_loading()
             self.area.spaces.active.region_3d.view_location = Vector(blender_position(
@@ -730,7 +750,7 @@ class MCENV_OT_preview_action(bpy.types.Operator):
     bl_idname = 'mcenv.preview_action'
     bl_label = 'Preview Action'
     bl_options = {'INTERNAL'}
-    action: EnumProperty(items=[(s,s,'') for s in ('SELECT','RELOAD','VIEW','SPAWN','PLAYER','IMPORT','CANCEL','FRAME','TOP')])
+    action: EnumProperty(items=[(s,s,'') for s in ('SELECT','RELOAD','VIEW','SPAWN','PLAYER','RESPAWN','IMPORT','CANCEL','FRAME','TOP','RESET')])
 
     def execute(self, context):
         if not _PREVIEW: return {'CANCELLED'}
@@ -773,6 +793,7 @@ class MCENV_PT_world_preview(bpy.types.Panel):
         row = layout.row(align=True)
         action_button(row,'FRAME','Frame selection','VIEWZOOM')
         action_button(row,'TOP','Top view','AXIS_TOP')
+        action_button(layout,'RESET','Reset upright view','FILE_REFRESH')
         box = layout.box(); box.label(text='Minecraft XYZ · inclusive')
         for axis in ('x','y','z'):
             row = box.row(align=True); row.prop(s,'min_'+axis); row.prop(s,'max_'+axis)
@@ -780,6 +801,9 @@ class MCENV_PT_world_preview(bpy.types.Panel):
         box.label(text='%d × %d × %d blocks' % tuple(spans))
         box.label(text='%s cells' % format(spans[0]*spans[1]*spans[2],','))
         layout.prop(s,'resources')
+        layout.prop(s,'texture_pack')
+        if s.preview_shading == 'SOLID':
+            layout.label(text='Alpha-safe textures use Material Preview.', icon='INFO')
         if not s.resources: layout.label(text='Final textures need a client JAR.',icon='ERROR')
         layout.prop(s,'mode'); layout.prop(s,'center')
         if s.mode == 'BLOCKS': layout.prop(s,'object_limit')
@@ -798,8 +822,12 @@ class MCENV_PT_world_preview(bpy.types.Panel):
         action_button(box,'RELOAD','Load at coordinates','FILE_REFRESH')
         action_button(box,'VIEW','Load around view (P)','VIEW_PAN')
         row = box.row(align=True)
-        action_button(row,'PLAYER','Player / spawn')
-        action_button(row,'SPAWN','World spawn')
+        action_button(row,'PLAYER','Center on player')
+        action_button(row,'SPAWN','Center on world spawn')
+        action_button(box,'RESPAWN','Center on player respawn (bed / anchor)')
+        box.label(text='Anchor buttons move the selection and view together.')
+        if p.reader.info.get('_mcenv_player_source'):
+            box.label(text='Player source: ' + p.reader.info['_mcenv_player_source'])
         if p.proxy_chunks:
             box.label(text='Surface proxies: caves/details omitted!', icon='ERROR')
             box.label(text='Raise budget, then Load at coordinates.')
