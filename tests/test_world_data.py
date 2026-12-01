@@ -189,7 +189,8 @@ class DataTests(unittest.TestCase):
                 block = 'minecraft:' + path.rsplit('/',1)[-1][:-5]
                 for face in r.faces((block,())):
                     if face[2]:
-                        self.assertIsNotNone(r.read(m.resource_path(face[2], 'textures', '.png')), (block, face[2]))
+                        for source, _ in m.texture_layers(face[2], face[4]):
+                            self.assertIsNotNone(r.read(m.resource_path(source, 'textures', '.png')), (block, source))
                 count += 1
             self.assertGreater(count, 1200)
             for name in ('grass_block','oak_log','vine','glass','glass_pane','redstone_wire','heavy_core'):
@@ -198,6 +199,66 @@ class DataTests(unittest.TestCase):
             self.assertTrue(r.opaque(('minecraft:grass_block',())))
             self.assertFalse(r.opaque(d.AIR))
         finally: r.close()
+
+    def test_layered_pack_zip_directory_and_vanilla_fallback(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            base = create_resources(root/'base.zip')
+            pack = root/'pack.zip'
+            with zipfile.ZipFile(pack, 'w') as z:
+                z.writestr('assets/minecraft/textures/block/stone.png', b'override')
+            for source in (pack, root/'folder'):
+                if source != pack:
+                    with zipfile.ZipFile(pack) as z: z.extractall(source)
+                r = m.Resources(source, base)
+                try:
+                    self.assertEqual(r.read('assets/minecraft/textures/block/stone.png'), b'override')
+                    self.assertEqual(len(r.faces(('minecraft:stone', ()))), 6)
+                    self.assertIsNone(r.read('assets/missing.png'))
+                finally: r.close()
+                self.assertIsNone(r.fallback.archive.fp)
+
+    def test_grass_overlay_one_surface_keeps_both_sources(self):
+        points = m.FACE_VERTICES['north']
+        uv = ((0,0),(1,0),(1,1),(0,1))
+        base = (points,uv,'minecraft:block/grass_block_side','north',False)
+        overlay = (points,uv,'minecraft:block/grass_block_side_overlay','north',True)
+        merged = m.merge_overlays([base,overlay])
+        self.assertEqual(len(merged),1)
+        self.assertEqual(m.texture_layers(merged[0][2]),
+            (('minecraft:block/grass_block_side',False),('minecraft:block/grass_block_side_overlay',True)))
+        different_uv = (points,tuple(reversed(uv)),overlay[2],'north',True)
+        self.assertEqual(len(m.merge_overlays([base,different_uv])),2)
+        self.assertEqual(len(m.merge_overlays([overlay])),1)
+
+    def test_ground_decal_lift_does_not_move_full_cubes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = create_resources(Path(temp)/'base.zip')
+            with zipfile.ZipFile(path,'a') as z:
+                z.writestr('assets/minecraft/blockstates/test_decal.json', json.dumps({'variants':{'':{'model':'block/test_decal'}}}))
+                z.writestr('assets/minecraft/models/block/test_decal.json', json.dumps({'elements':[
+                    {'from':[0,0,0], 'to':[16,0,16], 'faces':{'up':{'texture':'block/stone'},'down':{'texture':'block/stone'}}}]}))
+            r = m.Resources(path)
+            try:
+                faces = r.faces(('minecraft:test_decal',()))
+                self.assertTrue(all(p[1] == 1/1024 for f in faces for p in f[0]))
+                self.assertFalse(r.opaque(('minecraft:test_decal',())))
+                self.assertTrue(r.opaque(('minecraft:stone',())))
+            finally: r.close()
+
+    def test_playerdata_newest_fallback_and_embedded_precedence(self):
+        import gzip
+        with tempfile.TemporaryDirectory() as temp:
+            root = create_world(temp,{})
+            folder = root/'playerdata'; folder.mkdir()
+            for name, x, stamp in [('old',1,10),('new',5,20)]:
+                path = folder/(name+'.dat')
+                path.write_bytes(gzip.compress(nbt({'Pos':(9,(6,[x,70,3])), 'Dimension':(8,'minecraft:overworld')})))
+                os.utime(path,(stamp,stamp))
+            self.assertEqual(d.read_world_info(root)['Player']['Pos'],[5,70,3])
+            self.assertIn('new', d.read_world_info(root)['_mcenv_player_source'])
+            (root/'level.dat').write_bytes(gzip.compress(nbt({'Data':(10,{'Player':(10,{'Pos':(9,(6,[9,80,2]))})})})))
+            self.assertEqual(d.read_world_info(root)['Player']['Pos'],[9,80,2])
 
     def test_multipart_matching_and_coordinate_handedness(self):
         self.assertTrue(m.Resources.matches({'OR':[{'axis':'x|y'},{'powered':'true'}]},{'axis':'y'}))

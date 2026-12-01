@@ -44,9 +44,9 @@ area = next(a for a in main.screen.areas if a.type=='VIEW_3D')
 s = source.mcenv_world
 s.saves = str(world.parent); s.folder = str(world); s.resources = str(resource)
 s.preview_radius = 1
-# Exercise actual textured geometry/UVs/window workflow without EEVEE's large
-# shader compiler/render allocations on 1 GiB software-rendered CI machines.
-# The full Material Preview path needs a GPU-capable manual visual check.
+# Full textured workflow: saved SOLID preferences now migrate to Material
+# Preview. This older comprehensive test needs adequate GPU/host memory.
+# For bounded CI, use blender_patch_ui.py with MCENV_UI_COLORED=1 instead.
 s.preview_shading = 'SOLID'
 original = (len(bpy.data.objects),len(bpy.data.meshes),len(bpy.data.materials),len(bpy.data.scenes),len(bpy.data.images))
 original_bounds = tuple(getattr(s,k) for k in pmod._BOUND_KEYS)
@@ -83,11 +83,9 @@ def update():
             return .7
         elif stage == .5:
             subprocess.run(['scrot','--overwrite',str(artifacts/'browser.png')],check=True)
-            # Click the real chooser confirmation. Compact mode keeps the GUI
-            # regression runnable on 1 GiB CI machines with software rendering.
-            width,height = map(int,subprocess.check_output(['xdotool','getdisplaygeometry'],text=True).split())
-            x,y = (500,height-7) if width <= 900 else (620,940)
-            subprocess.run(['xdotool','mousemove',str(x),str(y),'click','1'],check=True)
+            # Confirm the dialog through its default action; absolute button
+            # coordinates become invalid whenever the chooser adds a setting.
+            subprocess.run(['xdotool','key','Return'],check=True)
             state['stage'] = 1
         elif stage == 1:
             p = pmod._PREVIEW

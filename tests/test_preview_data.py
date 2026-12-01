@@ -31,6 +31,34 @@ class PreviewTests(unittest.TestCase):
         self.assertEqual(p.initial_position(info,'END'),(0,64,0))
         self.assertEqual(p.initial_position({'spawn':{'pos':[4,50,-8]}},'OVERWORLD'),(4,50,-8))
 
+    def test_explicit_anchors_do_not_silently_fall_back(self):
+        info = {'SpawnX':10,'SpawnY':64,'SpawnZ':20,'Player':{
+            'Pos':[-.1,75.5,30], 'Dimension':'minecraft:the_nether',
+            'SpawnX':100,'SpawnY':65,'SpawnZ':-100,'SpawnDimension':'minecraft:overworld'}}
+        self.assertEqual(p.anchor_position(info,'OVERWORLD','SPAWN'),(10,64,20))
+        self.assertEqual(p.anchor_position(info,'NETHER','PLAYER'),(-1,75,30))
+        self.assertEqual(p.anchor_position(info,'OVERWORLD','RESPAWN'),(100,65,-100))
+        with self.assertRaisesRegex(ValueError,'another dimension'): p.anchor_position(info,'OVERWORLD','PLAYER')
+        with self.assertRaisesRegex(ValueError,'Overworld'): p.anchor_position(info,'NETHER','SPAWN')
+        with self.assertRaisesRegex(ValueError,'No saved'): p.anchor_position({},'OVERWORLD','PLAYER')
+        with self.assertRaisesRegex(ValueError,'No saved'): p.anchor_position({},'OVERWORLD','RESPAWN')
+        with self.assertRaisesRegex(ValueError,'not finite'):
+            p.anchor_position({'Player':{'Pos':[float('nan'),0,0]}},'OVERWORLD','PLAYER')
+
+    def test_modern_spawn_and_respawn_anchors(self):
+        info = {'spawn':{'pos':[3,70,-7]}, 'Player':{
+            'respawn':{'dimension':'minecraft:the_nether','pos':[6,80,9]}}}
+        self.assertEqual(p.anchor_position(info,'OVERWORLD','SPAWN'),(3,70,-7))
+        self.assertEqual(p.anchor_position(info,'NETHER','RESPAWN'),(6,80,9))
+
+    def test_center_preserves_inclusive_selection_dimensions(self):
+        bounds = (0,-20,0,15,30,15)
+        new = p.centered_bounds(bounds,(-100,70,200))
+        self.assertEqual(new,(-108,45,192,-93,95,207))
+        edge = p.centered_bounds(bounds,(0,-2048,0))
+        self.assertEqual(edge[1],-2048)
+        self.assertEqual(edge[4]-edge[1],50)
+
     def test_selection_inclusive_reverse_negative(self):
         self.assertEqual(p.selection_bounds((3,-10,7),(-8,5,1)),(-8,-10,1,3,5,7))
         self.assertEqual(p.selection_bounds((0,0,0),(0,0,0)),(0,0,0,0,0,0))
