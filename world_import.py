@@ -6,7 +6,6 @@ Later particles/entities can consume state keys without changing this UI.
 """
 from pathlib import Path
 import json
-import tempfile
 import time
 import traceback
 
@@ -33,6 +32,8 @@ class MCENV_WorldSettings(bpy.types.PropertyGroup):
     selected: IntProperty(default=0)
     folder: StringProperty(name='World folder', subtype='DIR_PATH', description='Java save containing level.dat; overrides the list when non-empty')
     resources: StringProperty(name='Client JAR / resources', subtype='FILE_PATH', description='Local Minecraft client JAR, resource ZIP, or directory containing assets; required for real textures/models')
+    texture_pack: StringProperty(name='Texture pack ZIP / folder', subtype='FILE_PATH', description='Optional pack layered over the matching client JAR; missing assets fall back to the client')
+    material_scope: EnumProperty(name='Material scope', default='WORLD', items=[('WORLD','All imported worlds','Only MCenv native imported world objects in this scene'),('SELECTED','Selected objects','Only selected native world meshes; shared data is copied before editing')])
     dimension: EnumProperty(name='Dimension', items=[('OVERWORLD','Overworld',''),('NETHER','Nether',''),('END','The End','')])
     mode: EnumProperty(name='Geometry', default='TYPES', items=[('TYPES','By block ID + textures','One selectable surface object per block ID and texture set across the entire selection; hidden faces removed'),('CHUNKS','By chunk (legacy)','One surface mesh per chunk; selection is regional, not by block type'),('BLOCKS','Independent blocks','Separate movable object per block; shared model meshes, no hidden-face removal')])
     min_x: IntProperty(name='Min X', default=0)
@@ -47,7 +48,8 @@ class MCENV_WorldSettings(bpy.types.PropertyGroup):
     environment: BoolProperty(name='Create / synchronize MCenv environment', default=False)
     status: StringProperty(default='Choose a world, then set a small import area.')
     preview_textures: BoolProperty(name='Textured model preview (uses client JAR)', default=True, description='Use local block models and textures; falls back to colored cubes without assets')
-    preview_shading: EnumProperty(name='Textured viewport', default='MATERIAL', items=[('MATERIAL','Material Preview (alpha + tint)','Evaluate material shaders; requires more GPU memory'),('SOLID','Fast solid textures','Lower GPU memory; does not evaluate tint, alpha overlays or animation UV mapping')])
+    preview_shading: EnumProperty(name='Textured viewport', default='MATERIAL', items=[('MATERIAL','Material Preview (alpha + tint)','Evaluate material shaders; requires more GPU memory'),('SOLID','Textures (alpha-safe compatibility)','Uses Material Preview: Workbench cannot display Minecraft cutout alpha, tint and layered textures correctly')])
+    start_anchor: EnumProperty(name='Initial center', default='AUTO', items=[('AUTO','Player, otherwise world spawn','Automatic initial location'),('SPAWN','World spawn','Overworld spawn'),('PLAYER','Saved player position','Requires saved position in selected dimension'),('RESPAWN','Player respawn','Bed / respawn anchor saved for the player')])
     preview_radius: IntProperty(name='Preview radius (chunks)', default=2, min=1, max=6, description='Loads all (2r+1) squared chunks around the center, not the entire saved world')
     preview_face_limit: IntProperty(name='Preview face budget', default=1000000, min=50000, max=2000000, description='Shared fairly across all requested chunks; over-budget chunks use a labeled surface proxy instead of partial vertical strips')
     preview_x: IntProperty(name='Center X', default=0)
@@ -137,23 +139,25 @@ class MCENV_OT_find_world_resources(bpy.types.Operator):
 
 class MCENV_OT_world_spawn(bpy.types.Operator):
     bl_idname = 'mcenv.world_spawn'
-    bl_label = 'Area around world spawn'
-    bl_description = 'Set a 32 x 32 block area around Overworld spawn; vertical range is editable'
+    bl_label = 'Center selection on world spawn'
+    bl_description = 'Move the current selection to a saved anchor, preserving its size'
+    bl_options = {'REGISTER', 'UNDO'}
+    anchor: EnumProperty(items=[('SPAWN','World spawn',''),('PLAYER','Saved player',''),('RESPAWN','Player respawn','')], default='SPAWN')
 
     def execute(self, context):
-        from .world_data import read_level
+        from .world_data import read_world_info
+        from .preview_data import anchor_position, centered_bounds
         s = context.scene.mcenv_world
         try:
-            info = read_level(selected_path(s) / 'level.dat')
-            if s.dimension != 'OVERWORLD':
-                raise WorldError('World spawn is an Overworld coordinate. Enter coordinates for this dimension manually.')
-            from .preview_data import initial_position
-            spawn_info = dict(info)
-            spawn_info.pop('Player', None)
-            x,y,z = initial_position(spawn_info, 'OVERWORLD')
-            s.min_x, s.max_x = x - 16, x + 15
-            s.min_z, s.max_z = z - 16, z + 15
-            s.min_y, s.max_y = max(-2048,y - 24), min(2047,y + 40)
+            info = read_world_info(selected_path(s))
+            point = anchor_position(info, s.dimension, self.anchor)
+            keys = ('min_x','min_y','min_z','max_x','max_y','max_z')
+            bounds = centered_bounds(tuple(getattr(s,k) for k in keys), point)
+            for key, value in zip(keys, bounds):
+                setattr(s, key, value)
+            s.preview_x, s.preview_y, s.preview_z = point
+            s.status = 'Selection centered on %s: %s' % (self.anchor.lower(), point)
+            self.report({'INFO'}, s.status)
             return {'FINISHED'}
         except (OSError, ValueError) as exc:
             self.report({'ERROR'}, str(exc))
@@ -183,7 +187,7 @@ class ImportSession:
         self.reader = WorldReader(self.path, s.dimension)
         sync_native_tints(self.scene)
         resources = bpy.path.abspath(s.resources) if s.resources else ''
-        self.resources = Resources(resources)
+        self.resources = Resources(bpy.path.abspath(s.texture_pack) if s.texture_pack else resources, resources if s.texture_pack else '')
         self.origin = self.bounds[:3] if s.center else (0,0,0)
         self.mode, self.dimension = s.mode, s.dimension
         self.environment = s.environment
@@ -195,6 +199,8 @@ class ImportSession:
         self.collection['mcenv_origin_xyz'] = list(self.origin)
         self.collection['mcenv_bounds_xyz'] = list(self.bounds)
         self.collection['mcenv_geometry'] = self.mode
+        self.collection['mcenv_client'] = resources
+        self.collection['mcenv_texture_pack'] = s.texture_pack
         self.meshes, self.materials, self.images = [], [], []
         self.material_cache, self.block_meshes, self.image_cache = {}, {}, {}
         self.objects, self.blocks, self.faces = 0, 0, 0
@@ -216,67 +222,13 @@ class ImportSession:
         key = material_key(texture, state, tint)
         if key in self.material_cache:
             return self.material_cache[key]
-        label = texture.split('/')[-1] if texture else state[0].split(':')[-1] + ' [fallback]'
+        from .world_materials import prepare_material
+        from .world_models import texture_layers
+        label = texture_layers(texture, tint)[0][0].split('/')[-1] if texture else state[0].split(':')[-1] + ' [fallback]'
         mat = bpy.data.materials.new('MCenv · ' + label + (' tinted' if tint else ''))
         self.materials.append(mat)
         self.material_cache[key] = mat
-        mat.use_nodes = True
-        mat['mcenv_block'] = state[0]
-        mat['mcenv_native'] = True
-        mat['mcenv_texture'] = texture
-        shader = mat.node_tree.nodes.get('Principled BSDF')
-        shader.inputs['Roughness'].default_value = 1.0
-        shader.inputs['Base Color'].default_value = (0.7,0.08,0.7,1)
-        mat.diffuse_color = (0.7,0.08,0.7,1)
-        image = None
-        image_cache = getattr(self, 'image_cache', {})
-        if texture in image_cache:
-            image = image_cache[texture]
-        elif texture:
-            from .world_models import resource_path
-            path = resource_path(texture, 'textures', '.png')
-            raw = self.resources.read(path)
-            if raw:
-                # Temporary extraction only; pack before unlinking, so .blend is portable.
-                with tempfile.TemporaryDirectory(prefix='mcenv_') as temp:
-                    target = Path(temp) / (label + '.png')
-                    target.write_bytes(raw)
-                    image = bpy.data.images.load(str(target), check_existing=False)
-                    self.images.append(image)
-                    image.pack()
-                    image.filepath = '//MCenv_textures/' + label + '.png'
-                    image_cache[texture] = image
-            else:
-                self.missing_textures.add(texture)
-        if image:
-            nodes, links = mat.node_tree.nodes, mat.node_tree.links
-            tex = nodes.new('ShaderNodeTexImage')
-            tex.image, tex.interpolation = image, 'Closest'
-            # Static first frame of vertical Minecraft texture strips.
-            if image.size[1] > image.size[0] > 0:
-                uv = nodes.new('ShaderNodeTexCoord')
-                mapping = nodes.new('ShaderNodeVectorMath'); mapping.operation = 'MULTIPLY_ADD'
-                ratio = image.size[0]/image.size[1]
-                mapping.inputs[1].default_value = (1,ratio,1)
-                mapping.inputs[2].default_value = (0,1-ratio,0)
-                links.new(uv.outputs['UV'], mapping.inputs[0]); links.new(mapping.outputs[0], tex.inputs['Vector'])
-            output = tex.outputs['Color']
-            if tint:
-                color = nodes.new('ShaderNodeRGB'); color.label = 'MCenv biome tint'
-                kind = tint_kind(state, tint)
-                for channel in range(3):
-                    driver = color.outputs[0].driver_add('default_value', channel).driver
-                    var = driver.variables.new(); var.name = 'tint'; var.type = 'SINGLE_PROP'
-                    var.targets[0].id_type = 'SCENE'; var.targets[0].id = self.scene
-                    var.targets[0].data_path = 'mcenv_world.tint_' + kind + '[%d]' % channel
-                    driver.expression = 'tint'
-                mix = nodes.new('ShaderNodeMixRGB'); mix.blend_type = 'MULTIPLY'; mix.inputs[0].default_value = 1
-                links.new(output, mix.inputs[1]); links.new(color.outputs[0], mix.inputs[2]); output = mix.outputs[0]
-            links.new(output, shader.inputs['Base Color'])
-            links.new(tex.outputs['Alpha'], shader.inputs['Alpha'])
-            # Blender 4.2 uses dithered transparency; no dependency on MCprep.
-            mat.surface_render_method = 'DITHERED'
-        return mat
+        return prepare_material(self, mat, texture, state, tint)
 
     def build_mesh(self, label, records, local=False):
         vertices, faces, uvs, materials, indices = [], [], [], [], []
@@ -405,6 +357,8 @@ class ImportSession:
         lines.extend(sorted(self.resources.warnings))
         make_report('MCenv direct world import', lines)
         self.scene.mcenv_world.status = summary
+        if not bpy.app.background and context.area and context.area.type == 'VIEW_3D' and self.images:
+            context.area.spaces.active.shading.type = 'MATERIAL'
         self.close()
         return summary
 
@@ -521,6 +475,118 @@ class MCENV_OT_import_world(bpy.types.Operator):
         self.end(context)
 
 
+def apply_world_materials(context, pack=None):
+    """Build replacements before committing slots; never edit external materials.
+
+    Copy shared meshes when required, and always create new materials. Selected
+    scope therefore cannot unexpectedly retexture unselected objects.
+    """
+    from types import SimpleNamespace
+    from .world_models import texture_layers, resource_path
+    s = context.scene.mcenv_world
+    base = bpy.path.abspath(s.resources) if s.resources else ''
+    chosen = (s.texture_pack if pack is None else pack)
+    chosen = bpy.path.abspath(chosen) if chosen else base
+    if not chosen:
+        raise WorldError('Choose the matching client JAR or a resource pack first.')
+    objects = list(context.selected_objects if s.material_scope == 'SELECTED' else context.scene.objects)
+    objects = [o for o in objects if o.type == 'MESH' and not o.library and not o.data.library
+               and any(m and m.get('mcenv_native') for m in o.data.materials)]
+    if not objects:
+        raise WorldError('No native MCenv world meshes in this scope. Import a world first.')
+    resources = Resources(chosen, base if chosen != base else '')
+    owner = SimpleNamespace(scene=context.scene, resources=resources, materials=[], images=[],
+                            material_cache={}, image_cache={}, missing_textures=set())
+    replacements, skipped = {}, []
+    try:
+        sync_native_tints(context.scene)
+        materials = {m for o in objects for m in o.data.materials if m and m.get('mcenv_native')}
+        for old in materials:
+            texture = old.get('mcenv_texture', '')
+            tint = bool(old.get('mcenv_tint', ' tinted' in old.name))
+            missing = [t for t, _ in texture_layers(texture, tint)
+                       if not t or not resources.read(resource_path(t, 'textures', '.png'))]
+            if missing:
+                skipped.append(old.name)
+                continue  # Keep the existing packed material, not a magenta replacement.
+            state = (old['mcenv_block'], tuple(sorted(json.loads(old.get('mcenv_state', '{}')).items())))
+            replacements[old] = ImportSession.material(owner, texture, state, tint)
+        if not replacements:
+            raise WorldError('No matching textures found. Existing materials were left unchanged.')
+        targets = {o for o in objects if any(m in replacements for m in o.data.materials)}
+        # Resolve all potentially shared mesh copies before assigning any slots.
+        for obj in targets:
+            if obj.data.users > 1:
+                obj.data = obj.data.copy()
+        for obj in targets:
+            for i, mat in enumerate(obj.data.materials):
+                if mat in replacements:
+                    obj.data.materials[i] = replacements[mat]
+        # Repeated preparation must not accumulate orphaned packed textures.
+        old_images = {n.image for old in replacements if old.node_tree
+                      for n in old.node_tree.nodes if n.type == 'TEX_IMAGE' and n.image}
+        for old in replacements:
+            if old.users == 0 and not old.use_fake_user:
+                bpy.data.materials.remove(old)
+        for image in old_images:
+            if image.users == 0 and not image.use_fake_user:
+                bpy.data.images.remove(image)
+        s.status = '%d materials applied on %d objects; %d kept (missing source textures).' % (len(replacements),len(targets),len(skipped))
+        make_report('MCenv material preparation / texture pack', [s.status, 'Source: ' + chosen,
+                    'Client fallback: ' + base, 'Scope: ' + s.material_scope,
+                    'Geometry/UVs unchanged. Model-changing packs require a new import.',
+                    'Kept materials:'] + skipped)
+        return len(replacements)
+    except Exception:
+        for mat in owner.materials:
+            if not mat.users:
+                bpy.data.materials.remove(mat)
+        for image in owner.images:
+            if not image.users:
+                bpy.data.images.remove(image)
+        raise
+    finally:
+        resources.close()
+
+
+class MCENV_OT_apply_world_materials(bpy.types.Operator):
+    bl_idname = 'mcenv.apply_world_materials'
+    bl_label = 'Apply Materials'
+    bl_description = 'Rebuild native MCenv shaders: nearest textures, cutout alpha, biome tint and grass layering'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        try:
+            apply_world_materials(context)
+            if context.area and context.area.type == 'VIEW_3D':
+                context.area.spaces.active.shading.type = 'MATERIAL'
+            self.report({'INFO'}, context.scene.mcenv_world.status)
+            return {'FINISHED'}
+        except Exception as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+
+
+class MCENV_OT_swap_texture_pack(bpy.types.Operator, ImportHelper):
+    bl_idname = 'mcenv.swap_texture_pack'
+    bl_label = 'Swap Texture Pack'
+    bl_description = 'Choose a resource ZIP / client JAR, replace native world textures and prepare shaders'
+    bl_options = {'REGISTER', 'UNDO'}
+    filter_glob: StringProperty(default='*.zip;*.jar', options={'HIDDEN'})
+
+    def execute(self, context):
+        try:
+            apply_world_materials(context, self.filepath)
+            context.scene.mcenv_world.texture_pack = self.filepath
+            if context.area and context.area.type == 'VIEW_3D':
+                context.area.spaces.active.shading.type = 'MATERIAL'
+            self.report({'INFO'}, context.scene.mcenv_world.status)
+            return {'FINISHED'}
+        except Exception as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+
+
 class MCENV_OT_import_world_obj(bpy.types.Operator, ImportHelper):
     bl_idname = 'mcenv.import_world_obj'
     bl_label = 'Import Mineways / OBJ'
@@ -614,10 +680,13 @@ class MCENV_PT_sidebar(bpy.types.Panel):
         layout.label(text='World folder overrides the saves list.',icon='INFO')
         layout.prop(s,'dimension')
         layout.operator('mcenv.world_spawn',icon='PIVOT_CURSOR')
+        layout.operator('mcenv.world_spawn', text='Center selection on player', icon='OUTLINER_OB_ARMATURE').anchor = 'PLAYER'
+        layout.operator('mcenv.world_spawn', text='Center selection on player respawn').anchor = 'RESPAWN'
         box = layout.box(); box.label(text='Selection · Minecraft XYZ (inclusive)')
         for axis in ('x','y','z'):
             row=box.row(align=True); row.prop(s,'min_'+axis); row.prop(s,'max_'+axis)
         layout.prop(s,'resources')
+        layout.prop(s,'texture_pack')
         layout.operator('mcenv.find_world_resources',icon='VIEWZOOM')
         if not s.resources:
             layout.label(text='No JAR: magenta cube preview only.',icon='ERROR')
@@ -636,6 +705,12 @@ class MCENV_PT_sidebar(bpy.types.Panel):
         layout.separator()
         layout.operator('mcenv.import_world_obj',icon='FILE_3D')
         layout.label(text='OBJ cannot recover original block IDs.')
+        box = layout.box(); box.label(text='Native world materials', icon='MATERIAL')
+        box.prop(s, 'material_scope')
+        box.operator('mcenv.apply_world_materials', icon='MATERIAL')
+        box.operator('mcenv.swap_texture_pack', icon='FILE_REFRESH')
+        box.label(text='ZIP / JAR, or paste pack folder above.')
+        box.label(text='Model-changing packs need a new import.')
         layout.separator()
         layout.label(text=s.status[:90],icon='INFO')
         layout.label(text='Close/save Minecraft before importing.')
@@ -661,6 +736,7 @@ class MCENV_PT_sidebar_environment(bpy.types.Panel):
 
 CLASSES = (MCENV_WorldEntry,MCENV_WorldSettings,MCENV_UL_worlds,MCENV_OT_scan_worlds,
            MCENV_OT_find_world_resources,MCENV_OT_world_spawn,MCENV_OT_import_world,MCENV_OT_import_world_obj,
+           MCENV_OT_apply_world_materials,MCENV_OT_swap_texture_pack,
            MCENV_PT_sidebar,MCENV_PT_sidebar_environment)
 
 
