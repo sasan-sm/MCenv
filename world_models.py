@@ -34,6 +34,39 @@ def material_key(texture, state, tint):
     return (texture or state[0], tint_kind(state, tint))
 
 
+LAYER_PREFIX = '@mcenv_layers:'
+
+
+def texture_layers(texture, tint=False):
+    """Serializable source identities, retained through apply/swap and .blend saves."""
+    if texture.startswith(LAYER_PREFIX):
+        return tuple((name, bool(colored)) for name, colored in
+                     json.loads(texture[len(LAYER_PREFIX):]))
+    return ((texture, bool(tint)),)
+
+
+def merge_overlays(faces):
+    """Grass's coplanar dirt/overlay must be one shader, not two depth surfaces.
+
+    Merge only matching vertex/UV/cull layouts. Other multipart geometry is
+    deliberately left untouched; its UVs may not be compositable.
+    """
+    result = []
+    for face in faces:
+        points, uv, texture, cull, tint = face
+        if texture.endswith('/grass_block_side_overlay'):
+            for i, base in enumerate(result):
+                if (base[0], base[1], base[3]) == (points, uv, cull) and not base[4]:
+                    layers = [(base[2], False), (texture, bool(tint))]
+                    result[i] = (points, uv, LAYER_PREFIX + json.dumps(layers), cull, True)
+                    break
+            else:
+                result.append(face)
+        else:
+            result.append(face)
+    return result
+
+
 def block_group_key(state, faces):
     """Group all states of a block ID with the same complete texture/tint set.
 
@@ -67,13 +100,21 @@ def resource_path(identifier, kind, suffix='.json'):
 
 
 class Resources:
-    def __init__(self, path=''):
+    def __init__(self, path='', fallback=''):
+        self.fallback = None
         self.path = Path(path) if path else None
         self.archive = None
         if self.path and self.path.is_file():
             self.archive = zipfile.ZipFile(self.path)
         elif self.path and not (self.path / 'assets').is_dir():
             raise ValueError('Resources must be a client .jar/.zip or a folder containing assets/')
+        try:
+            if fallback and str(fallback) != str(path):
+                self.fallback = Resources(fallback)
+        except Exception:
+            if self.archive:
+                self.archive.close()
+            raise
         self.json_cache = {}
         self.model_cache = {}
         self.faces_cache = {}
@@ -82,6 +123,8 @@ class Resources:
         self.warnings = set()
 
     def close(self):
+        if self.fallback:
+            self.fallback.close()
         if self.archive:
             self.archive.close()
 
@@ -90,7 +133,7 @@ class Resources:
             try:
                 info = self.archive.getinfo(path)
             except KeyError:
-                return None
+                return self.fallback.read(path) if self.fallback else None
             if info.file_size > 16 * 1024 * 1024:
                 raise ValueError('Resource exceeds 16 MiB safety limit: ' + path)
             return self.archive.read(info)
@@ -100,7 +143,7 @@ class Resources:
                 if target.stat().st_size > 16 * 1024 * 1024:
                     raise ValueError('Resource exceeds safety limit: ' + path)
                 return target.read_bytes()
-        return None
+        return self.fallback.read(path) if self.fallback else None
 
     def json(self, path):
         if path not in self.json_cache:
@@ -211,6 +254,10 @@ class Resources:
                 hi = tuple(v / 16 for v in element.get('to', (16,16,16)))
                 for direction, face in element.get('faces', {}).items():
                     points = [tuple(lo[i] + p[i] * (hi[i]-lo[i]) for i in range(3)) for p in FACE_VERTICES[direction]]
+                    # Ground decals (litter, petals) at local Y=0 otherwise
+                    # compete with the supporting block's top in the depth buffer.
+                    if abs(hi[1] - lo[1]) < 1e-8 and abs(lo[1]) < 1e-8:
+                        points = [(p[0], p[1] + 1/1024, p[2]) for p in points]
                     rotation = element.get('rotation')
                     if rotation:
                         points = [self.rotate(p, rotation['axis'], rotation['angle'], tuple(v/16 for v in rotation['origin']), rotation.get('rescale', False)) for p in points]
@@ -245,7 +292,7 @@ class Resources:
             self.missing.add(state[0])
             result = [(points, ((0,0),(1,0),(1,1),(0,1)), '', direction, False)
                       for direction, points in FACE_VERTICES.items()]
-        self.faces_cache[state] = tuple(result)
+        self.faces_cache[state] = tuple(merge_overlays(result))
         return self.faces_cache[state]
 
     def occludes(self, state, neighbor):
