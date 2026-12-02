@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 bl_info = {
-    "name": "MCenv", "author": "MCenv contributors <sasan.sm23@gmail.com>", "version": (1, 0, 4),
+    "name": "MCenv", "author": "MCenv contributors <sasan.sm23@gmail.com>", "version": (1, 0, 5),
     "blender": (4, 2, 0), "location": "3D View > Sidebar > MCenv; Properties > World > MCenv",
     "description": "Independent Java world/OBJ import with Minecraft-inspired environment tools",
     "category": "Lighting",
