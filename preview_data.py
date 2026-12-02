@@ -128,21 +128,22 @@ def preview_chunk(reader, cx, cz, origin, low, high, face_limit, resources=None)
                     if not solid[state]: continue
                     x,y,z = cx*16+lx,sy*16+ly,cz*16+lz
                     block = states[state]
-                    model_faces = (resources.faces(block) if resources else
-                                   [(points,None,None,direction,False)
-                                    for direction,points in FACE_VERTICES.items()])
-                    for points,uv,texture,direction,tint in model_faces:
-                        dx,dy,dz = DIRECTIONS.get(direction,(0,0,0))
+                    def neighbor(direction):
+                        dx,dy,dz = DIRECTIONS[direction]
                         nx,ny,nz = lx+dx,ly+dy,lz+dz
-                        if direction is None or y+dy < low or y+dy > high:
-                            visible = True
-                        elif 0 <= nx < 16 and 0 <= ny < 16 and 0 <= nz < 16:
-                            neighbor = states[indices[ny*256+nz*16+nx]]
-                            visible = (not resources.occludes(block, neighbor) if resources else neighbor[0] in AIR_NAMES)
-                        else:
-                            neighbor = reader.block(x+dx,y+dy,z+dz)
-                            visible = (not resources.occludes(block, neighbor) if resources else neighbor[0] in AIR_NAMES)
-                        if not visible: continue
+                        if y+dy < low or y+dy > high:
+                            from .world_data import AIR
+                            return AIR
+                        if 0 <= nx < 16 and 0 <= ny < 16 and 0 <= nz < 16:
+                            return states[indices[ny*256+nz*16+nx]]
+                        return reader.block(x+dx,y+dy,z+dz)
+                    if resources:
+                        surfaces = resources.surfaces(block, neighbor)
+                    else:
+                        surfaces = ((block,(points,None,None,direction,False))
+                                    for direction,points in FACE_VERTICES.items()
+                                    if neighbor(direction)[0] in AIR_NAMES)
+                    for component, (points,uv,texture,direction,tint) in surfaces:
                         if len(faces) >= face_limit:
                             yield (verts,faces,colors,True)
                             return
@@ -150,7 +151,7 @@ def preview_chunk(reader, cx, cz, origin, low, high, face_limit, resources=None)
                         verts.extend(blender_position((x+v[0],y+v[1],z+v[2]),origin)
                                      for v in points)
                         faces.append(tuple(range(start,start+4)))
-                        colors.append((texture,block,tint,uv) if resources else palette_colors[state])
+                        colors.append((texture,component,tint,uv) if resources else palette_colors[state])
                 yield None
     yield (verts,faces,colors,False)
 

@@ -157,7 +157,7 @@ class PreviewSession:
         self.meshes, self.objects, self.materials = [], [], []
         self.box = None
         self.timer = self.hud = self.box_handler = None
-        self.box_batch = self.box_shader = None
+        self.box_batch = self.box_fill_batch = self.box_shader = None
         self.closed = False
         self.action = ''
         self.corner = None
@@ -499,6 +499,12 @@ class PreviewSession:
             self.box.hide_viewport = True
         if self.box_shader is None: self.box_shader = gpu.shader.from_builtin('UNIFORM_COLOR')
         self.box_batch = batch_for_shader(self.box_shader,'LINES',{'pos':points},indices=edges)
+        # Six translucent panels form a volume silhouette without inserting
+        # geometry into the preview scene or intercepting block ray picking.
+        panels = ((0,1,3,2),(4,6,7,5),(0,4,5,1),
+                  (2,3,7,6),(0,2,6,4),(1,5,7,3))
+        triangles = [(p[0],p[1],p[2]) for p in panels] + [(p[0],p[2],p[3]) for p in panels]
+        self.box_fill_batch = batch_for_shader(self.box_shader,'TRIS',{'pos':points},indices=triangles)
 
     def draw_box(self):
         if self.closed or bpy.context.window != self.window or bpy.context.area != self.area: return
@@ -506,15 +512,23 @@ class PreviewSession:
         old_depth = gpu.state.depth_test_get()
         old_blend = gpu.state.blend_get()
         old_width = gpu.state.line_width_get()
+        old_mask = gpu.state.depth_mask_get()
         try:
             gpu.state.depth_test_set('NONE')
+            gpu.state.depth_mask_set(False)
             gpu.state.blend_set('ALPHA')
             gpu.state.line_width_set(2.0)
             self.box_shader.bind()
+            if self.box_fill_batch:
+                # Two panels usually overlap: 2.5% each gives a very faint
+                # ~5% warm amber wash, including selected terrain behind faces.
+                self.box_shader.uniform_float('color',(1,.63,.16,.025))
+                self.box_fill_batch.draw(self.box_shader)
             self.box_shader.uniform_float('color',(1,.55,.06,1))
             self.box_batch.draw(self.box_shader)
         finally:
             gpu.state.depth_test_set(old_depth)
+            gpu.state.depth_mask_set(old_mask)
             gpu.state.blend_set(old_blend)
             gpu.state.line_width_set(old_width)
 
@@ -619,7 +633,7 @@ class PreviewSession:
             bpy.types.SpaceView3D.draw_handler_remove(self.hud,'WINDOW'); self.hud = None
         if self.box_handler:
             bpy.types.SpaceView3D.draw_handler_remove(self.box_handler,'WINDOW'); self.box_handler = None
-        self.box_batch = self.box_shader = None
+        self.box_batch = self.box_fill_batch = self.box_shader = None
         try:
             if self.area: self.area.header_text_set(None)
         except ReferenceError: pass
