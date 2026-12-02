@@ -11,7 +11,7 @@ import unittest
 import zlib
 
 sys.path.insert(0,str(Path(__file__).parent))
-from fixtures import create_world, create_resources, pack_indices, nbt
+from fixtures import create_world, create_resources, create_surface_resources, pack_indices, nbt
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -259,6 +259,69 @@ class DataTests(unittest.TestCase):
             self.assertIn('new', d.read_world_info(root)['_mcenv_player_source'])
             (root/'level.dat').write_bytes(gzip.compress(nbt({'Data':(10,{'Player':(10,{'Pos':(9,(6,[9,80,2]))})})})))
             self.assertEqual(d.read_world_info(root)['Player']['Pos'],[9,80,2])
+
+    def test_emissive_cross_is_one_surface_with_distinct_glow_source(self):
+        with tempfile.TemporaryDirectory() as temp:
+            r = m.Resources(create_surface_resources(Path(temp)/'assets.zip'))
+            try:
+                faces = r.faces(('minecraft:firefly_bush',()))
+                self.assertEqual(len(faces),2)  # one front/back pair, not two competing pairs
+                for face in faces:
+                    spec = m.surface_definition(face[2], face[4])
+                    self.assertEqual(spec['layers'],[['minecraft:block/firefly_bush',False]])
+                    self.assertEqual(spec['emission'],[['minecraft:block/firefly_bush_emissive',1]])
+                    self.assertEqual(len(m.texture_layers(face[2])),2)
+                self.assertFalse(r.missing)
+            finally: r.close()
+
+    def test_water_is_a_separate_component_for_aquatic_and_waterlogged_cells(self):
+        with tempfile.TemporaryDirectory() as temp:
+            r = m.Resources(create_surface_resources(Path(temp)/'assets.zip'))
+            try:
+                for name in ('seagrass','tall_seagrass','kelp','kelp_plant','bubble_column'):
+                    state = ('minecraft:'+name,())
+                    components = r.components(state)
+                    self.assertEqual(components[-1][0],m.WATER_STATE)
+                    self.assertEqual(len(components[-1][1]),6)
+                    self.assertEqual(len(components[0][1]),0 if name=='bubble_column' else 2)
+                wet = ('minecraft:oak_fence',(('waterlogged','true'),))
+                dry = ('minecraft:oak_fence',(('waterlogged','false'),))
+                self.assertEqual(len(r.components(wet)),2)
+                self.assertEqual(len(r.components(dry)),1)
+                self.assertEqual(len(r.components(m.WATER_STATE)),1)
+                self.assertFalse(r.missing)
+            finally: r.close()
+
+    def test_water_interfaces_do_not_make_holes_or_cull_the_plant(self):
+        with tempfile.TemporaryDirectory() as temp:
+            r = m.Resources(create_surface_resources(Path(temp)/'assets.zip'))
+            try:
+                plant = ('minecraft:seagrass',())
+                self.assertTrue(r.occludes(m.WATER_STATE,plant))
+                self.assertTrue(r.occludes(m.WATER_STATE,('minecraft:kelp',())))
+                self.assertFalse(r.occludes(plant,m.WATER_STATE))
+                self.assertFalse(r.occludes(('minecraft:lava',()),plant))
+                visible = list(r.surfaces(plant,lambda direction:m.WATER_STATE))
+                self.assertEqual(len(visible),2)
+                self.assertTrue(all(state==plant for state,face in visible))
+                isolated = list(r.surfaces(plant,lambda direction:d.AIR))
+                self.assertEqual(sum(state==m.WATER_STATE for state,face in isolated),6)
+                self.assertEqual(sum(state==plant for state,face in isolated),2)
+            finally: r.close()
+
+    def test_partial_glow_pack_keeps_model_and_base_texture_fallback(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = create_surface_resources(Path(temp)/'base.zip')
+            pack = Path(temp)/'pack.zip'
+            with zipfile.ZipFile(pack,'w') as z:
+                z.writestr('assets/minecraft/textures/block/firefly_bush_emissive.png',b'custom glow')
+            r = m.Resources(pack,base)
+            try:
+                face = r.faces(('minecraft:firefly_bush',()))[0]
+                refs = m.texture_layers(face[2])
+                self.assertIsNotNone(r.read(m.resource_path(refs[0][0],'textures','.png')))
+                self.assertEqual(r.read(m.resource_path(refs[1][0],'textures','.png')),b'custom glow')
+            finally: r.close()
 
     def test_multipart_matching_and_coordinate_handedness(self):
         self.assertTrue(m.Resources.matches({'OR':[{'axis':'x|y'},{'powered':'true'}]},{'axis':'y'}))

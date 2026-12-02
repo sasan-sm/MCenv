@@ -9,7 +9,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'tests'))
-from fixtures import create_world, create_resources
+from fixtures import create_world, create_resources, create_surface_resources
 package = types.ModuleType('mcenv_preview_test')
 package.__path__ = [str(ROOT)]
 sys.modules[package.__name__] = package
@@ -19,8 +19,8 @@ m = importlib.import_module(package.__name__+'.world_models')
 
 
 class PreviewTests(unittest.TestCase):
-    def mesh(self,reader,cx=0,cz=0,origin=(0,0,0),low=-64,high=319,limit=10000):
-        yields = list(p.preview_chunk(reader,cx,cz,origin,low,high,limit))
+    def mesh(self,reader,cx=0,cz=0,origin=(0,0,0),low=-64,high=319,limit=10000,resources=None):
+        yields = list(p.preview_chunk(reader,cx,cz,origin,low,high,limit,resources))
         self.assertTrue(any(v is None for v in yields))
         return next(v for v in yields if v is not None)
 
@@ -167,16 +167,45 @@ class PreviewTests(unittest.TestCase):
                 self.assertEqual(len(colors),len(faces))
 
     def test_fluid_internal_faces_culled_in_textured_preview(self):
-        class Fluids:
-            def __init__(self): self.base = m.Resources()
+        class Fluids(m.Resources):
             def faces(self, state):
+                if state[0] in d.AIR_NAMES: return ()
                 return [(points,((0,0),(1,0),(1,1),(0,1)),'minecraft:block/water_still',direction,True)
                         for direction,points in m.FACE_VERTICES.items()]
-            def occludes(self, state, neighbor): return self.base.occludes(state,neighbor)
         with tempfile.TemporaryDirectory() as t:
             reader = d.WorldReader(create_world(t,{(0,0,0):'minecraft:water',(1,0,0):'minecraft:water'}))
             data = next(v for v in p.preview_chunk(reader,0,0,(0,0,0),-64,319,100,Fluids()) if v is not None)
             self.assertEqual(len(data[1]),10)
+
+    def test_aquatic_preview_has_continuous_water_and_separate_plant(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            blocks = {(x,0,z):'minecraft:water' for x in range(3) for z in range(3)}
+            blocks[1,0,1] = 'minecraft:seagrass'
+            r = m.Resources(create_surface_resources(root/'assets.zip'))
+            try:
+                verts,faces,records,clipped = self.mesh(d.WorldReader(create_world(root/'world',blocks)),resources=r)
+                water = [f for f,record in zip(faces,records) if record[1][0]=='minecraft:water']
+                plants = [f for f,record in zip(faces,records) if record[1][0]=='minecraft:seagrass']
+                self.assertEqual(len(water),30)  # full 3x1x3 outer shell, no center hole
+                self.assertEqual(len(plants),2)
+                tops = [f for f in water if all(verts[i][2]==1 for i in f)]
+                self.assertEqual(len(tops),9)
+                self.assertFalse(clipped)
+            finally: r.close()
+
+    def test_aquatic_water_culling_crosses_chunk_boundaries(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            blocks = {(15,0,0):'minecraft:water',(16,0,0):'minecraft:kelp'}
+            reader = d.WorldReader(create_world(root/'world',blocks))
+            r = m.Resources(create_surface_resources(root/'assets.zip'))
+            try:
+                payloads = [self.mesh(reader,cx=cx,resources=r) for cx in (0,1)]
+                records = [record for mesh in payloads for record in mesh[2]]
+                self.assertEqual(sum(record[1][0]=='minecraft:water' for record in records),10)
+                self.assertEqual(sum(record[1][0]=='minecraft:kelp' for record in records),2)
+            finally: r.close()
 
     def test_modern_dimension_layout(self):
         with tempfile.TemporaryDirectory() as t:

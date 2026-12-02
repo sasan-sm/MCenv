@@ -130,3 +130,25 @@ def create_resources(path):
             archive.writestr(name,json.dumps(value))
         archive.writestr('assets/minecraft/textures/block/stone.png',png())
     return path
+
+
+def create_surface_resources(path):
+    """Small crossed plants, light-emitting overlays and a fluid asset."""
+    path = create_resources(path)
+    cross = {'from':[0,0,8], 'to':[16,16,8],
+             'faces':{d:{'texture':'#cross','uv':[0,0,16,16]} for d in ('north','south')}}
+    glow = dict(cross, light_emission=15,
+                faces={d:{'texture':'#glow','uv':[0,0,16,16]} for d in ('north','south')})
+    files = {
+        'assets/minecraft/models/block/test_cross.json':{'textures':{'cross':'block/seagrass'},'elements':[cross]},
+        'assets/minecraft/models/block/test_glow.json':{'textures':{'cross':'block/firefly_bush','glow':'block/firefly_bush_emissive'},'elements':[cross,glow]},
+    }
+    for name in ('seagrass','tall_seagrass','kelp','kelp_plant','oak_fence'):
+        files['assets/minecraft/blockstates/'+name+'.json'] = {'variants':{'':{'model':'block/test_cross'}}}
+    files['assets/minecraft/blockstates/firefly_bush.json'] = {'variants':{'':{'model':'block/test_glow'}}}
+    with zipfile.ZipFile(path,'a') as archive:
+        for name, value in files.items():
+            archive.writestr(name,json.dumps(value))
+        for name in ('water_still','seagrass','firefly_bush','firefly_bush_emissive'):
+            archive.writestr('assets/minecraft/textures/block/'+name+'.png',png())
+    return path

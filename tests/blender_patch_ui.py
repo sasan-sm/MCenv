@@ -68,6 +68,13 @@ def update():
             expected = 'SOLID' if colored else 'MATERIAL'
             check(p.area.spaces.active.shading.type==expected,'Actual viewport uses expected shading: ' + expected)
             check(p.faces>0 and not p.missing_textures and not p.errors,'Live preview generated')
+            check(p.box_fill_batch is not None,'Six-panel translucent selection fill is built')
+            with bpy.context.temp_override(window=p.window,area=p.area,region=pmod.region_for(p.area)):
+                import gpu
+                before_state=(gpu.state.depth_test_get(),gpu.state.depth_mask_get(),gpu.state.blend_get(),gpu.state.line_width_get())
+                p.draw_box()
+                after_state=(gpu.state.depth_test_get(),gpu.state.depth_mask_get(),gpu.state.blend_get(),gpu.state.line_width_get())
+                check(before_state==after_state,'Selection fill restores depth, blend and line GPU state')
             q=p.area.spaces.active.region_3d.view_rotation
             check(abs((q.inverted() @ Vector((0,0,1))).x)<1e-5,'Live viewport has an upright Z axis')
             check(p.origin==(2,1,2),'Initial center uses saved player')
@@ -93,6 +100,16 @@ def update():
         if stage==5:
             q=p.area.spaces.active.region_3d.view_rotation
             check(abs((q.inverted() @ Vector((0,0,1))).x)<1e-5,'Reset upright view clears manual roll')
+            if os.environ.get('MCENV_UI_SCREENSHOT'):
+                p.area.spaces.active.show_region_ui=False
+                p.area.spaces.active.region_3d.view_distance=60
+                p.area.tag_redraw()
+                stage=5.5
+                return .5
+            p.close(False);stage=6
+            return .3
+        if stage==5.5:
+            subprocess.run(['scrot','--overwrite',os.environ['MCENV_UI_SCREENSHOT']],check=True)
             p.close(False);stage=6
             return .3
         if stage==6:
