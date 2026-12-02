@@ -35,14 +35,25 @@ def material_key(texture, state, tint):
 
 
 LAYER_PREFIX = '@mcenv_layers:'
+SURFACE_PREFIX = '@mcenv_surface:'
+WATER_STATE = ('minecraft:water', (('level', '0'),))
+AQUATIC_BLOCKS = frozenset(('seagrass', 'tall_seagrass', 'kelp', 'kelp_plant', 'bubble_column'))
+
+
+def surface_definition(texture, tint=False):
+    """Keep diffuse layers and light-emitting overlays distinct and portable."""
+    if texture.startswith(SURFACE_PREFIX):
+        return json.loads(texture[len(SURFACE_PREFIX):])
+    if texture.startswith(LAYER_PREFIX):
+        return {'layers': json.loads(texture[len(LAYER_PREFIX):]), 'emission': []}
+    return {'layers': [[texture, bool(tint)]], 'emission': []}
 
 
 def texture_layers(texture, tint=False):
     """Serializable source identities, retained through apply/swap and .blend saves."""
-    if texture.startswith(LAYER_PREFIX):
-        return tuple((name, bool(colored)) for name, colored in
-                     json.loads(texture[len(LAYER_PREFIX):]))
-    return ((texture, bool(tint)),)
+    spec = surface_definition(texture, tint)
+    diffuse = [(name, bool(colored)) for name, colored in spec['layers']]
+    return tuple(diffuse + [(name, False) for name, strength in spec.get('emission', [])])
 
 
 def merge_overlays(faces):
@@ -64,6 +75,48 @@ def merge_overlays(faces):
                 result.append(face)
         else:
             result.append(face)
+    return result
+
+
+def merge_emission_faces(faces, emitting):
+    """JSON light_emission overlays must not become competing depth planes."""
+    result = list(faces)
+    for face, strength in emitting:
+        points, uv, texture, cull, tint = face
+        for i, base in enumerate(result):
+            if (base[0], base[1], base[3]) == (points, uv, cull):
+                spec = surface_definition(base[2], base[4])
+                spec.setdefault('emission', []).append([texture, strength])
+                result[i] = (points, uv, SURFACE_PREFIX + json.dumps(spec), cull, base[4])
+                break
+        else:
+            spec = {'layers': [[texture, bool(tint)]], 'emission': [[texture, strength]]}
+            result.append((points, uv, SURFACE_PREFIX + json.dumps(spec), cull, tint))
+    return result
+
+
+def mark_reverse_planes(faces):
+    """Carry explicit front/back plane culling into Cycles, not just Eevee."""
+    groups = {}
+    for i, face in enumerate(faces):
+        key = tuple(sorted(tuple(round(v,9) for v in point) for point in face[0]))
+        groups.setdefault(key, []).append(i)
+    result = list(faces)
+    def normal(points):
+        a,b,c = points[:3]
+        u = [b[i]-a[i] for i in range(3)]; v = [c[i]-a[i] for i in range(3)]
+        return (u[1]*v[2]-u[2]*v[1], u[2]*v[0]-u[0]*v[2], u[0]*v[1]-u[1]*v[0])
+    for indices in groups.values():
+        if len(indices) < 2: continue
+        for i in indices:
+            n = normal(faces[i][0])
+            if not any(sum(a*b for a,b in zip(n,normal(faces[j][0]))) < -1e-12
+                       for j in indices if j != i):
+                continue
+            points,uv,texture,cull,tint = faces[i]
+            spec = surface_definition(texture,tint)
+            spec['cull_backfaces'] = True
+            result[i] = (points,uv,SURFACE_PREFIX+json.dumps(spec),cull,tint)
     return result
 
 
@@ -119,6 +172,7 @@ class Resources:
         self.model_cache = {}
         self.faces_cache = {}
         self.opacity_cache = {}
+        self.fluid_cache = {}
         self.missing = set()
         self.warnings = set()
 
@@ -233,12 +287,17 @@ class Resources:
     def faces(self, state):
         if state in self.faces_cache:
             return self.faces_cache[state]
-        result = []
+        if state[0] == 'minecraft:bubble_column':
+            # Its visible surface belongs to the contained water, not a cube
+            # fallback for a deliberately special-rendered block.
+            self.faces_cache[state] = ()
+            return ()
+        result, emitting = [], []
         fluid = state[0].split(':')[-1]
         if fluid in ('water', 'lava'):
             texture = 'minecraft:block/' + fluid + '_still'
             if self.read(resource_path(texture, 'textures', '.png')):
-                self.warnings.add('Fluid geometry is approximated by full cubes; no flowing slopes or waterlogging')
+                self.warnings.add('Fluid surfaces are block-aligned approximations; exact flowing slopes are not implemented')
                 result = [(points, ((0,0),(1,0),(1,1),(0,1)), texture, direction, fluid == 'water')
                           for direction, points in FACE_VERTICES.items()]
         variants = [] if result else self.variants(state)
@@ -283,7 +342,13 @@ class Resources:
                     coords = [(u0/16,1-v1/16),(u1/16,1-v1/16),(u1/16,1-v0/16),(u0/16,1-v0/16)]
                     turns = (face.get('rotation', 0) // 90) % 4
                     coords = coords[turns:] + coords[:turns]
-                    result.append((tuple(points), tuple(coords), texture, cull, 'tintindex' in face))
+                    resolved = (tuple(points), tuple(coords), texture, cull, 'tintindex' in face)
+                    light = max(0, min(15, float(element.get('light_emission', 0))))
+                    if light:
+                        emitting.append((resolved, light / 15))
+                    else:
+                        result.append(resolved)
+        result = mark_reverse_planes(merge_emission_faces(merge_overlays(result), emitting))
         if not result and models and all(not m.get('_mcenv_missing') and not m.get('_mcenv_builtin') for m in models):
             # Explicit empty models (e.g. invisible blocks) must stay empty.
             self.faces_cache[state] = ()
@@ -292,18 +357,58 @@ class Resources:
             self.missing.add(state[0])
             result = [(points, ((0,0),(1,0),(1,1),(0,1)), '', direction, False)
                       for direction, points in FACE_VERTICES.items()]
-        self.faces_cache[state] = tuple(merge_overlays(result))
+        self.faces_cache[state] = tuple(result)
         return self.faces_cache[state]
+
+    def fluid_kind(self, state):
+        """Java keeps water as a fluid state inside aquatic/waterlogged blocks."""
+        if state not in self.fluid_cache:
+            name = state[0].split(':')[-1]
+            vanilla = state[0].startswith('minecraft:')
+            if vanilla and name in ('water', 'lava'):
+                value = name
+            elif (vanilla and name in AQUATIC_BLOCKS) or self.properties(state).get('waterlogged') == 'true':
+                value = 'water'
+            else:
+                value = ''
+            self.fluid_cache[state] = value
+        return self.fluid_cache[state]
+
+    def components(self, state):
+        """Separate plant/block geometry from the water occupying its cell."""
+        result = [(state, self.faces(state))]
+        if self.fluid_kind(state) == 'water' and state[0] != 'minecraft:water':
+            result.append((WATER_STATE, self.faces(WATER_STATE)))
+        return result
+
+    def surfaces(self, state, neighbor, cull_solid=True):
+        """One visibility pipeline for import and preview, including fluid cells.
+
+        `neighbor(direction)` must return air outside the selected Y/XYZ bounds.
+        Fluid interfaces are removed even in independent-object mode, so plant
+        cells cannot leave boxed holes or duplicated internal water walls.
+        """
+        nearby = {}
+        for component, faces in self.components(state):
+            liquid = component[0] in ('minecraft:water', 'minecraft:lava')
+            for face in faces:
+                direction = face[3]
+                if direction and (cull_solid or liquid):
+                    if direction not in nearby:
+                        nearby[direction] = neighbor(direction)
+                    if self.occludes(component, nearby[direction]):
+                        continue
+                yield component, face
 
     def occludes(self, state, neighbor):
         """Same visibility rules for the final mesh and the browser."""
         if self.opaque(neighbor):
             return True
+        if state[0] in ('minecraft:water', 'minecraft:lava'):
+            return self.fluid_kind(state) == self.fluid_kind(neighbor)
         if state[0] != neighbor[0]:
             return False
         name = state[0].split(':')[-1]
-        if name in ('water', 'lava'):
-            return True  # Fluids currently use full-cube geometry.
         return (any(token in name for token in ('glass', 'ice')) and
                 self.properties(state) == self.properties(neighbor))
 
