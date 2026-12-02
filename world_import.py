@@ -271,36 +271,42 @@ class ImportSession:
         for cx, cz in self.coords:
             records = []
             for pos, state in self.reader.blocks(cx, cz, self.bounds):
-                model_faces = self.resources.faces(state)
                 self.blocks += 1
+                surfaces = self.resources.surfaces(state, lambda direction: self.neighbor(pos, direction),
+                                                    cull_solid=self.mode != 'BLOCKS')
                 if self.mode == 'BLOCKS':
-                    if self.objects >= self.object_limit:
-                        raise WorldError('Block object limit exceeded; use a smaller selection or Optimized scene')
-                    if state not in self.block_meshes:
-                        self.faces += len(model_faces)
-                        if self.faces > self.face_limit:
-                            raise WorldError('Mesh face limit exceeded')
-                        self.block_meshes[state] = self.build_mesh(state[0], [((0,0,0),state,face) for face in model_faces], local=True)
-                    obj = self.object(state[0].split(':')[-1], self.block_meshes[state], blender_position(pos, self.origin))
-                    obj['mcenv_block'] = state[0]
-                    obj['mcenv_state'] = json.dumps(dict(state[1]), sort_keys=True)
-                    obj['mcenv_xyz'] = list(pos)
+                    components = {}
+                    for component, face in surfaces:
+                        components.setdefault(component, []).append(face)
+                    for component, model_faces in components.items():
+                        if self.objects >= self.object_limit:
+                            raise WorldError('Block object limit exceeded (including water components); use a smaller selection')
+                        # Solid block instances still share their complete model.
+                        # Water meshes share only when the visible-face mask agrees.
+                        mesh_key = (component, tuple(model_faces))
+                        if mesh_key not in self.block_meshes:
+                            self.faces += len(model_faces)
+                            if self.faces > self.face_limit:
+                                raise WorldError('Mesh face limit exceeded')
+                            self.block_meshes[mesh_key] = self.build_mesh(component[0],
+                                [((0,0,0),component,face) for face in model_faces], local=True)
+                        obj = self.object(component[0].split(':')[-1], self.block_meshes[mesh_key], blender_position(pos, self.origin))
+                        obj['mcenv_block'] = component[0]
+                        obj['mcenv_state'] = json.dumps(dict(component[1]), sort_keys=True)
+                        obj['mcenv_xyz'] = list(pos)
+                        if component != state:
+                            obj['mcenv_host_block'] = state[0]
                 else:
-                    if self.mode == 'TYPES' and state not in group_keys:
-                        group_keys[state] = block_group_key(state, model_faces)
-                    for face in model_faces:
-                        cull = face[3]
-                        if cull:
-                            neighbor = self.neighbor(pos, cull)
-                            if self.resources.occludes(state, neighbor):
-                                continue
+                    for component, face in surfaces:
                         self.faces += 1
                         if self.faces > self.face_limit:
                             raise WorldError('Face limit exceeded; reduce the selected area')
                         if self.mode == 'TYPES':
-                            groups.setdefault(group_keys[state], []).append((pos,state,face))
+                            if component not in group_keys:
+                                group_keys[component] = block_group_key(component, self.resources.faces(component))
+                            groups.setdefault(group_keys[component], []).append((pos,component,face))
                         else:
-                            records.append((pos,state,face))
+                            records.append((pos,component,face))
                 if self.blocks % 128 == 0:
                     yield
             if records:
