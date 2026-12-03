@@ -153,6 +153,9 @@ with tempfile.TemporaryDirectory(prefix='mcenv_patch_') as temp:
         else: check(min(alpha)<.01 and max(alpha)>.99, 'Rendered leaf-style cutouts are transparent, not black')
         bpy.data.images.remove(image)
     owner.resources.close()
+    # Last render uses cutout; explicitly retain the now-unused layered fixture.
+    # Blender legitimately drops zero-user materials when saving/reloading.
+    layered.use_fake_user=True
     bpy.ops.wm.save_as_mainfile(filepath=str(root/'patch_roundtrip.blend'))
     bpy.ops.wm.open_mainfile(filepath=str(root/'patch_roundtrip.blend'))
     check(any(mat.get('mcenv_texture','').startswith(m.LAYER_PREFIX) for mat in bpy.data.materials), 'Composite source metadata survives .blend round-trip')

@@ -211,6 +211,47 @@ with tempfile.TemporaryDirectory(prefix='mcenv_test_') as temp:
     check(obj.data.materials[0].node_tree is not None,'MTL material imported')
     check(all(n.interpolation=='Closest' for n in obj.data.materials[0].node_tree.nodes if n.type=='TEX_IMAGE'),'OBJ pixel texture filtering')
 
+    # Coordinate-selected rotations must match in preview and all import modes.
+    import zipfile
+    random_pack=root/'variants.zip'
+    with zipfile.ZipFile(random_pack,'w') as archive:
+        archive.writestr('assets/minecraft/blockstates/grass_block.json',json.dumps({
+            'variants':{'snowy=false':[{'model':'minecraft:block/grass_block','y':angle}
+                                      for angle in (0,90,180,270)]}}))
+    random_world=create_world(root/'random_grass',{
+        (x,0,z):'minecraft:grass_block' for x in range(16) for z in range(16)})
+    s.folder=str(random_world); s.texture_pack=str(random_pack)
+    s.min_x=s.min_y=s.min_z=s.max_y=0; s.max_x=s.max_z=15
+    def uv_signature(points,uvs):
+        minx=min(p[0] for p in points); miny=min(p[1] for p in points)
+        return tuple(sorted((round(p[0]-minx,6),round(p[1]-miny,6),round(uv[0],6),round(uv[1],6))
+                            for p,uv in zip(points,uvs)))
+    for mode in ('TYPES','CHUNKS','BLOCKS'):
+        s.mode=mode; run=ImportSession(bpy.context)
+        try:
+            for _ in run.run(): pass
+            actual={}
+            for ob in run.collection.objects:
+                for poly in ob.data.polygons:
+                    if poly.normal.z<.99: continue
+                    points=[tuple(ob.data.vertices[vi].co[i]+ob.location[i] for i in range(3)) for vi in poly.vertices]
+                    uvs=[tuple(ob.data.uv_layers[0].data[li].uv) for li in poly.loop_indices]
+                    actual[round(min(p[0] for p in points)),round(min(p[1] for p in points))]=uv_signature(points,uvs)
+            from importlib import import_module
+            pd=import_module(addon.__name__+'.preview_data')
+            verts,faces,records,_=next(v for v in pd.preview_chunk(run.reader,0,0,run.origin,0,0,2000,run.resources) if v is not None)
+            preview={}
+            for face,record in zip(faces,records):
+                points=[verts[vi] for vi in face]
+                if not all(abs(p[2]-1)<1e-6 for p in points):continue
+                preview[round(min(p[0] for p in points)),round(min(p[1] for p in points))]=uv_signature(points,record[3])
+            check(len(actual)==256 and actual==preview,mode+': exact preview/import UV agreement for 256 random grass tops')
+            check(len(set(actual.values()))==4,mode+': all four legal grass orientations present')
+            if mode=='BLOCKS':check(len({ob.data.as_pointer() for ob in run.collection.objects})==4,
+                                     'Random independent blocks share four meshes, not one mesh per block')
+        finally:run.close(rollback=True)
+    s.texture_pack=''
+
     # Original environment remains operational with the new module enabled.
     check(bpy.ops.mcenv.create()=={'FINISHED'},'Original environment creation')
     check(bpy.context.scene.mc_env.enabled,'Original environment enabled')
@@ -220,6 +261,7 @@ with tempfile.TemporaryDirectory(prefix='mcenv_test_') as temp:
     check(bpy.ops.mcenv.import_world()=={'FINISHED'},'Tinted JSON block model import')
     check(any(mat.node_tree and mat.node_tree.animation_data and mat.node_tree.animation_data.drivers for mat in bpy.data.materials),'Biome tint connected to original scene settings')
     p=bpy.context.scene.mc_env
+    s.tint_mode='LINEAR'  # Preserve 1.2.5 palette regression in legacy mode.
     p.biome='DESERT'
     expected=addon.engine.biome_color(p,'GRASS')
     check(all(abs(s.tint_grass[i]-expected[i])<1e-6 for i in range(3)),'Existing biome presets drive native tint colors')
@@ -228,6 +270,97 @@ with tempfile.TemporaryDirectory(prefix='mcenv_test_') as temp:
     native=next(c for c in import_collections() if c['mcenv_source']==s.folder)
     counts=addon.biome_materials.bind(bpy.context.scene,list(native.objects))
     check(counts['materials']==0,'Native materials protected from double biome binding')
+
+    # 1.2.6: finite render lifecycle, stable graph topology and memory budgets.
+    scene=bpy.context.scene; eng=addon.engine
+    def graph_links():
+        return tuple(sorted((l.from_node.name,l.from_socket.identifier,
+                             l.to_node.name,l.to_socket.identifier,l.as_pointer())
+                            for l in scene.world.node_tree.links))
+    eng.sync(scene); before=graph_links()
+    for _ in range(10): eng.sync(scene)
+    check(before==graph_links(),'Repeated environment sync preserves every shader link identity')
+    original_lock=scene.render.use_lock_interface
+    old_strength=scene.world.node_tree.nodes['Ambient'].inputs[1].default_value
+    eng.render_begin(scene)
+    check(scene.render.use_lock_interface,'Render initialization locks interface for handler safety')
+    p.ambient_strength=3
+    check(scene.world.node_tree.nodes['Ambient'].inputs[1].default_value==old_strength,
+          'Property callbacks defer shader mutation during rendering')
+    eng.render_end(scene); eng.flush_pending()
+    check(scene.render.use_lock_interface==original_lock and not eng._RENDERING,
+          'Render completion restores previous interface lock')
+    check(scene.world.node_tree.nodes['Ambient'].inputs[1].default_value==3,
+          'Deferred ambient edit applied after render without clamping')
+    scene.render.use_lock_interface=True
+    eng.render_begin(scene); eng.render_end(scene)
+    check(scene.render.use_lock_interface,'Existing enabled interface lock is retained')
+    scene.render.use_lock_interface=original_lock
+    p.fog=True; p.fog_distance=0; p.fog_size=1
+    fog=eng.owned(scene,'Fog')
+    check(fog.scale.x<=64.01 and fog.scale.y<=64.01,'Dense local fog does not allocate a fixed 2048-wide cage')
+    check(eng.material(scene,'Fog').node_tree.nodes['Density'].inputs[1].default_value==3,
+          'Fog density preserves requested optical falloff, not a hidden quality clamp')
+    p.stars_resolution='1024'
+    check(tuple(eng.star_map(scene).size)==(1024,512),'Low-memory star mask budget respected')
+    p.stars_resolution='2048'
+    check(tuple(eng.star_map(scene).size)==(2048,1024),'Balanced star texture uses one quarter of original pixels')
+    test_mesh=bpy.data.meshes.new('Cloud surface test')
+    eng.cube_geometry(test_mesh,[(0,0,0),(1,0,0)],cull_internal=True)
+    check(len(test_mesh.polygons)==10,'Solid cloud neighbors remove internal faces')
+    bpy.data.meshes.remove(test_mesh)
+    s.tint_mode='MCPREP'; p.biome='PLAINS'
+    expected=tuple(int(addon.properties.BIOMES['PLAINS'][1][i:i+2],16)/255 for i in (0,2,4))
+    check(all(abs(s.tint_grass[i]-expected[i])<1e-6 for i in range(3)),
+          'MCprep-like mode supplies display RGB multiplier exactly once')
+    check(all(abs(mat.node_tree.nodes.get('Principled BSDF').inputs['Roughness'].default_value-.7)<1e-6
+              for mat in native.objects[0].data.materials),'Native principled roughness matches MCprep 0.7')
+    # Handler phase must not introduce one-frame lag for keyframed settings
+    # or the active camera (pre-evaluation handlers see the previous pose).
+    for frame,strength,x in ((1,.5,2),(2,3,7)):
+        p.ambient_strength=strength; p.keyframe_insert(data_path='ambient_strength',frame=frame)
+        scene.camera.location.x=x; scene.camera.keyframe_insert(data_path='location',frame=frame)
+    for frame,strength,x in ((1,.5,2),(2,3,7)):
+        scene.frame_set(frame)
+        check(abs(scene.world.node_tree.nodes['Ambient'].inputs[1].default_value-strength)<1e-6,
+              'Keyframed ambient is current on frame %d'%frame)
+        check(abs(eng.material(scene,'Fog').node_tree.nodes['Camera distance'].inputs[1].default_value[0]-x)<1e-6,
+              'Fog uses current animated camera pose on frame %d'%frame)
+    p.keyframe_delete(data_path='ambient_strength',frame=1);p.keyframe_delete(data_path='ambient_strength',frame=2)
+    scene.camera.animation_data_clear()
+    p.fog=False
+    if os.environ.get('MCENV_RENDER_STRESS'):
+        cpu=os.environ['MCENV_RENDER_STRESS']=='CYCLES'
+        engine_label='Cycles CPU' if cpu else 'EEVEE'
+        scene.render.engine='CYCLES' if cpu else 'BLENDER_EEVEE_NEXT'
+        if cpu:
+            scene.cycles.device='CPU'; scene.cycles.samples=32
+        else:
+            scene.eevee.taa_render_samples=32
+            # Test infrastructure only: the sandbox has 1 GiB total RAM;
+            # EEVEE's default shadow pool alone is 512 MiB.
+            scene.eevee.shadow_pool_size='16'
+        scene.render.resolution_x=scene.render.resolution_y=64
+        scene.render.resolution_percentage=100
+        scene.render.image_settings.file_format='PNG'
+        for index,(strength,fog_enabled,distance,size) in enumerate([
+                (.5,False,80,160),(3,False,80,160),(3,True,0,1),(3,True,2,4)]):
+            p.ambient_strength=strength; p.fog=fog_enabled
+            p.fog_distance=distance; p.fog_size=size
+            scene.render.filepath=str(root/('eevee-stress-%d.png'%index))
+            bpy.ops.render.render(write_still=True)
+            check(Path(scene.render.filepath).stat().st_size>0,'%s 32-sample stress render %d completed'%(engine_label,index))
+            check(not eng._RENDERING and not eng._ERRORS,'Render handlers leave no busy/error state')
+        p.animate=True; p.preview_day_cycle=True
+        scene.frame_start=1; scene.frame_end=3
+        scene.render.filepath=str(root/'eevee-animation-')
+        bpy.ops.render.render(animation=True)
+        check(all((root/('eevee-animation-%04d.png'%i)).is_file() for i in (1,2,3)),
+              'Three-frame %s animation with dense fog completes'%engine_label)
+        check(not eng._RENDERING and scene.render.use_lock_interface==original_lock,
+              'Animation render restores interface and handler state')
+        p.fog=False
+    check(not eng._ERRORS,'No environment sync exceptions in stability regression')
 
     # Native save/load proves settings and packed material links survive.
     saved=root/'roundtrip.blend'

@@ -178,7 +178,7 @@ class DataTests(unittest.TestCase):
         self.assertNotEqual(m.material_key('same',('minecraft:grass_block',()),True),
                             m.material_key('same',('minecraft:oak_leaves',()),True))
 
-    @unittest.skipUnless(os.environ.get('MCENV_TEST_CLIENT'), 'Set MCENV_TEST_CLIENT to audit a real 26.3 client JAR')
+    @unittest.skipUnless(os.environ.get('MCENV_TEST_CLIENT'), 'Set MCENV_TEST_CLIENT to audit a real Java client JAR')
     def test_real_client_default_models_and_textures(self):
         r = m.Resources(os.environ['MCENV_TEST_CLIENT'])
         try:
@@ -192,7 +192,7 @@ class DataTests(unittest.TestCase):
                         for source, _ in m.texture_layers(face[2], face[4]):
                             self.assertIsNotNone(r.read(m.resource_path(source, 'textures', '.png')), (block, source))
                 count += 1
-            self.assertGreater(count, 1200)
+            self.assertGreater(count, 1000)  # Includes 1.21.5 and newer clients.
             for name in ('grass_block','oak_log','vine','glass','glass_pane','redstone_wire','heavy_core'):
                 self.assertNotIn('minecraft:'+name, r.missing)
                 self.assertTrue(r.faces(('minecraft:'+name,())))
@@ -322,6 +322,85 @@ class DataTests(unittest.TestCase):
                 self.assertIsNotNone(r.read(m.resource_path(refs[0][0],'textures','.png')))
                 self.assertEqual(r.read(m.resource_path(refs[1][0],'textures','.png')),b'custom glow')
             finally: r.close()
+
+    @unittest.skipUnless(os.environ.get('MCENV_TEST_CLIENT'), 'Requires local client assets')
+    def test_real_client_random_rotation_policy(self):
+        r=m.Resources(os.environ['MCENV_TEST_CLIENT'])
+        try:
+            for name in ('grass_block','sand','dirt','stone','netherrack'):
+                state=('minecraft:'+name,())
+                choices={json.dumps(r.variants(state,(x,64,3)),sort_keys=True) for x in range(128)}
+                self.assertGreater(len(choices),1,name)
+                self.assertLessEqual(len(choices),24,name)
+                self.assertTrue(r.opaque(state),name)
+            log=('minecraft:oak_log',(('axis','y'),))
+            self.assertEqual(len({json.dumps(r.variants(log,(x,64,3)),sort_keys=True) for x in range(128)}),1)
+        finally:r.close()
+
+    def test_weighted_variants_are_stable_and_respect_weights(self):
+        models = [{'model':'block/a','weight':1},{'model':'block/b','weight':3}]
+        positions = [(x,70,z) for x in range(-32,32) for z in range(-8,8)]
+        choices = [m.Resources.choose_variant(models,p) for p in positions]
+        self.assertEqual(choices,[m.Resources.choose_variant(models,p) for p in positions])
+        share = sum(c['model']=='block/b' for c in choices)/len(choices)
+        self.assertGreater(share,.65); self.assertLess(share,.85)
+        self.assertEqual(m.Resources.choose_variant(models,None),models[0])
+        self.assertEqual(m.Resources.choose_variant(models[0],(1,2,3)),models[0])
+        with self.assertRaises(ValueError): m.Resources.choose_variant([], (0,0,0))
+
+    def test_position_seed_java_signed_arithmetic(self):
+        self.assertEqual(m.Resources.position_seed((0,0,0)),0)
+        # Cross-checked using Java long/int overflow and arithmetic shift.
+        self.assertEqual(m.Resources.position_seed((1,2,3)),-33674130277896)
+        self.assertEqual(m.Resources.position_seed((-1,2,-3)),-33674130277896)
+
+    def test_random_models_cache_combinations_not_coordinates(self):
+        r = m.Resources()
+        definition = {'variants':{'':[{'model':'block/test','y':v} for v in (0,90,180,270)]}}
+        r.json_cache[m.resource_path('minecraft:test','blockstates')] = definition
+        r.model_cache['block/test'] = {'textures':{'all':'block/test'},'elements':[
+            {'faces':{d:{'texture':'#all','cullface':d} for d in m.FACE_VERTICES}}]}
+        state=('minecraft:test',())
+        signatures=set()
+        for x in range(-64,64):
+            faces = r.faces(state,(x,64,5))
+            top=next(f for f in faces if f[3]=='up')
+            signatures.add(tuple(sorted(zip(top[0],top[1]))))
+            self.assertEqual(faces,r.faces(state,(x,64,5)))
+        self.assertEqual(len(signatures),4)
+        self.assertEqual(len(r.faces_cache),4)
+        self.assertTrue(r.opaque(state))
+
+    def test_random_partial_model_never_occludes_as_a_full_cube(self):
+        r=m.Resources()
+        r.json_cache[m.resource_path('test','blockstates')]={'variants':{'':[
+            {'model':'block/cube'},{'model':'block/slab'}]}}
+        faces={d:{'texture':'block/test','cullface':d} for d in m.FACE_VERTICES}
+        r.model_cache['block/cube']={'elements':[{'faces':faces}]}
+        r.model_cache['block/slab']={'elements':[{'from':[0,0,0],'to':[16,8,16],'faces':faces}]}
+        self.assertFalse(r.opaque(('test',())))
+
+    def test_uv_lock_preserves_world_top_orientation(self):
+        uv=[(0,0),(1,0),(1,1),(0,1)]
+        original=dict(zip(m.FACE_VERTICES['up'],uv))
+        for angle in (0,90,180,270):
+            coords=m.Resources.locked_uv(uv,'up',{'y':angle})
+            points=[m.Resources.rotate(p,'y',-angle) for p in m.FACE_VERTICES['up']]
+            transformed={tuple(round(c,6) for c in p):co for p,co in zip(points,coords)}
+            self.assertEqual(original,transformed)
+        for direction in m.FACE_VERTICES:
+            self.assertEqual(m.Resources.locked_uv(uv,direction,{}),uv)
+
+    def test_multipart_uses_coordinate_alternatives(self):
+        r=m.Resources()
+        r.json_cache[m.resource_path('test','blockstates')]={'multipart':[
+            {'when':{'powered':'true'},'apply':[{'model':'a'},{'model':'b','weight':2}]},
+            {'apply':{'model':'always'}}]}
+        state=('test',(('powered','true'),))
+        results=[r.variants(state,(x,5,0)) for x in range(32)]
+        self.assertEqual({v[0]['model'] for v in results},{'a','b'})
+        self.assertTrue(all(v[1]['model']=='always' for v in results))
+        self.assertEqual(r.variants(('test',(('powered','false'),)),(0,5,0)),[{'model':'always'}])
 
     def test_multipart_matching_and_coordinate_handedness(self):
         self.assertTrue(m.Resources.matches({'OR':[{'axis':'x|y'},{'powered':'true'}]},{'axis':'y'}))

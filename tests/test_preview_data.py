@@ -168,7 +168,7 @@ class PreviewTests(unittest.TestCase):
 
     def test_fluid_internal_faces_culled_in_textured_preview(self):
         class Fluids(m.Resources):
-            def faces(self, state):
+            def faces(self, state, position=None):
                 if state[0] in d.AIR_NAMES: return ()
                 return [(points,((0,0),(1,0),(1,1),(0,1)),'minecraft:block/water_still',direction,True)
                         for direction,points in m.FACE_VERTICES.items()]
