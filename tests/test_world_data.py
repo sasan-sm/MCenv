@@ -8,6 +8,7 @@ import struct
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import zlib
 
 sys.path.insert(0,str(Path(__file__).parent))
@@ -370,6 +371,66 @@ class DataTests(unittest.TestCase):
         self.assertEqual(len(signatures),4)
         self.assertEqual(len(r.faces_cache),4)
         self.assertTrue(r.opaque(state))
+
+    def test_static_faces_skip_selector_work_after_first_voxel(self):
+        r = m.Resources()
+        state = ('minecraft:test', ())
+        r.json_cache[m.resource_path(state[0], 'blockstates')] = {
+            'variants': {'': {'model': 'block/test'}}}
+        r.model_cache['block/test'] = {'elements': [{'faces': {
+            d: {'texture': 'block/test', 'cullface': d} for d in m.FACE_VERTICES}}]}
+        first = r.faces(state, (0, 64, 0))
+        with patch.object(r, 'variant_selection', side_effect=AssertionError('Repeated model selection')):
+            for x in range(256):
+                self.assertIs(r.faces(state, (x, 64, 0)), first)
+        self.assertEqual(len(r.faces_cache), 1)
+        self.assertEqual(len(r.variant_groups_cache), 1)
+
+    def test_random_faces_compile_once_and_never_serialize_cache_keys(self):
+        r = m.Resources()
+        state = ('minecraft:test', ())
+        r.json_cache[m.resource_path(state[0], 'blockstates')] = {'variants': {'': [
+            {'model': 'block/test', 'y': y, 'weight': i+1}
+            for i, y in enumerate((0, 90, 180, 270))]}}
+        r.model_cache['block/test'] = {'elements': [{'faces': {
+            d: {'texture': 'block/test', 'cullface': d} for d in m.FACE_VERTICES}}]}
+        for x in range(256):
+            r.faces(state, (x, 64, 0))
+        self.assertEqual(len(r.faces_cache), 4)
+        with patch.object(r, 'properties', side_effect=AssertionError('Repeated properties')), \
+             patch.object(m, 'resource_path', side_effect=AssertionError('Repeated resource path')), \
+             patch.object(m.json, 'dumps', side_effect=AssertionError('Serialized cache key')):
+            for x in range(256, 512):
+                r.faces(state, (x, 64, 0))
+        self.assertEqual(len(r.faces_cache), 4)
+        self.assertEqual(len(r.variant_groups_cache), 1)
+        self.assertNotIn(state, r.static_faces_cache)
+
+    def test_compiled_choices_match_original_weighted_selection(self):
+        r = m.Resources()
+        a = [{'model': 'a', 'weight': 0}, {'model': 'b', 'weight': 7},
+             {'model': 'c', 'weight': 2}]
+        b = [{'model': 'd', 'weight': 3}, {'model': 'e', 'weight': 1}]
+        r.json_cache[m.resource_path('test', 'blockstates')] = {
+            'variants': {'powered=true': a, 'powered=false': {'model': 'off'}},
+            'multipart': [{'apply': b}, {'when': {'powered': 'true'},
+                                        'apply': {'model': 'always'}}]}
+        for powered in ('true', 'false'):
+            state = ('test', (('powered', powered),))
+            for position in [None] + [(x, -64+x % 17, -2*x) for x in range(-512, 512)]:
+                expected = [m.Resources.choose_variant(a, position),
+                            m.Resources.choose_variant(b, position), {'model': 'always'}]
+                if powered == 'false':
+                    expected = [{'model': 'off'}, m.Resources.choose_variant(b, position)]
+                self.assertEqual(r.variants(state, position), expected)
+        self.assertEqual(len(r.variant_groups_cache), 2)
+
+    def test_empty_compiled_alternatives_raise(self):
+        r = m.Resources()
+        r.json_cache[m.resource_path('test', 'blockstates')] = {'variants': {'': []}}
+        with self.assertRaisesRegex(ValueError, 'Empty blockstate'):
+            r.faces(('test', ()), (0, 0, 0))
+        self.assertEqual(r.variant_groups_cache, {})
 
     def test_random_partial_model_never_occludes_as_a_full_cube(self):
         r=m.Resources()

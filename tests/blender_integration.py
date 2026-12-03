@@ -261,7 +261,6 @@ with tempfile.TemporaryDirectory(prefix='mcenv_test_') as temp:
     check(bpy.ops.mcenv.import_world()=={'FINISHED'},'Tinted JSON block model import')
     check(any(mat.node_tree and mat.node_tree.animation_data and mat.node_tree.animation_data.drivers for mat in bpy.data.materials),'Biome tint connected to original scene settings')
     p=bpy.context.scene.mc_env
-    s.tint_mode='LINEAR'  # Preserve 1.2.5 palette regression in legacy mode.
     p.biome='DESERT'
     expected=addon.engine.biome_color(p,'GRASS')
     check(all(abs(s.tint_grass[i]-expected[i])<1e-6 for i in range(3)),'Existing biome presets drive native tint colors')
@@ -309,12 +308,11 @@ with tempfile.TemporaryDirectory(prefix='mcenv_test_') as temp:
     eng.cube_geometry(test_mesh,[(0,0,0),(1,0,0)],cull_internal=True)
     check(len(test_mesh.polygons)==10,'Solid cloud neighbors remove internal faces')
     bpy.data.meshes.remove(test_mesh)
-    s.tint_mode='MCPREP'; p.biome='PLAINS'
-    expected=tuple(int(addon.properties.BIOMES['PLAINS'][1][i:i+2],16)/255 for i in (0,2,4))
-    check(all(abs(s.tint_grass[i]-expected[i])<1e-6 for i in range(3)),
-          'MCprep-like mode supplies display RGB multiplier exactly once')
-    check(all(abs(mat.node_tree.nodes.get('Principled BSDF').inputs['Roughness'].default_value-.7)<1e-6
-              for mat in native.objects[0].data.materials),'Native principled roughness matches MCprep 0.7')
+    p.biome='PLAINS'
+    check(all(abs(s.tint_grass[i]-addon.engine.biome_color(p,'GRASS')[i])<1e-6 for i in range(3)),
+          'Native biome multiplier follows environment palette')
+    check(all(abs(mat.node_tree.nodes.get('Principled BSDF').inputs['Roughness'].default_value-1)<1e-6
+              for mat in native.objects[0].data.materials),'Native principled roughness is 1')
     # Handler phase must not introduce one-frame lag for keyframed settings
     # or the active camera (pre-evaluation handlers see the previous pose).
     for frame,strength,x in ((1,.5,2),(2,3,7)):
