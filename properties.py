@@ -173,8 +173,8 @@ TEXTURE_SETS = [('MAIN','Main','Bundled main textures (default)'),
 def update(self, context):
     from .engine import sync
     scene = self.id_data
-    if isinstance(scene, bpy.types.Scene) and self.enabled:
-        sync(scene)
+    if isinstance(scene, bpy.types.Scene):
+        sync(scene)  # Also refresh native biome tints with environment disabled.
 
 
 def update_time(self, context):
@@ -279,6 +279,7 @@ class MCENV_Settings(bpy.types.PropertyGroup):
     moon_phase: EnumProperty(name='Moon phase', items=[(str(i), n, '') for i,n in enumerate(['Full Moon','Waning Gibbous','Last Quarter','Waning Crescent','New Moon','Waxing Crescent','First Quarter','Waxing Gibbous'])], update=update)
     moon_tilt: FloatProperty(name='Moon angle', default=0, update=update)
     moon_scale: FloatProperty(name='Moon scale', description='Sprite size multiplier; 2.222222 gives the Java 40:100 full-card projection (about 5.725 degrees for the core)', default=MOON_SPRITE_SCALE, min=0, soft_max=5, precision=3, update=update)
+    stars_resolution: EnumProperty(name='Star texture budget', description='Directional mask width; 2048 uses one quarter of the 4096 bake/GPU texture area', items=[('1024','Low (1024)','Lowest memory'),('2048','Balanced (2048)','Default memory/quality balance'),('4096','High (4096)','Original 1.2.5 resolution; more memory')], default='2048', update=update)
     stars_count: IntProperty(name='Star count', description='Number of stars in the night sky', default=420, min=0, soft_max=2000, max=10000, update=update)
     stars_size: FloatProperty(name='Star size', default=.045, min=.001, max=.15, update=update)
     stars_size_random: FloatProperty(name='Random star size', description='0 keeps every star the same size; higher values give the stars random sizes around Star size', default=0, min=0, max=1, subtype='FACTOR', update=update)

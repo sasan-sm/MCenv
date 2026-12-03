@@ -13,6 +13,8 @@ from . import assets
 
 _BUSY = set()
 _ERRORS = {}
+_RENDERING = {}  # Scene pointer -> original interface lock, restored on finish/cancel.
+_PENDING = set()
 BRAND = 'MCenv'
 # Accept alternate internal data names without changing the displayed brand.
 LEGACY_BRAND = 'mc' + '-env'
@@ -102,7 +104,10 @@ def node(tree, kind, name, **attrs):
 
 
 def link(t, a, out, b, inp):
-    t.links.new(a.outputs[out], b.inputs[inp])
+    source, target = a.outputs[out], b.inputs[inp]
+    if any(edge.from_socket == source for edge in target.links):
+        return
+    t.links.new(source, target)
 
 
 def math_node(t, name, op, a=None, b=None):
@@ -220,6 +225,9 @@ def world_setup(scene):
         link(t,coords,'Window',scale,0)
         link(t,scale,0,image,'Vector')
     t=w.node_tree
+    if not t.nodes.get('Base sky'):
+        base=node(t,'ShaderNodeMixRGB','Base sky')
+        base.inputs[0].default_value=0
     # Remove obsolete procedural nodes; square stars now live in a directional World layer.
     for legacy in ('Stars','Star size','Sky height','Above horizon','Star mask','Star color'):
         n=t.nodes.get(legacy)
@@ -228,8 +236,13 @@ def world_setup(scene):
     return w
 
 
-def cube_geometry(mesh, centers, sx=1, sy=1, sz=1, flat=False):
+def cube_geometry(mesh, centers, sx=1, sy=1, sz=1, flat=False, cull_internal=False):
     verts=[]; faces=[]
+    cells={tuple(round(p[i]/size,6) for i,size in enumerate((sx,sy,sz)))
+           for p in centers} if cull_internal and not flat else set()
+    layouts=[((0,3,2,1),(0,0,-1)),((4,5,6,7),(0,0,1)),
+             ((0,1,5,4),(0,-1,0)),((1,2,6,5),(1,0,0)),
+             ((2,3,7,6),(0,1,0)),((3,0,4,7),(-1,0,0))]
     for x,y,z in centers:
         i=len(verts)
         if flat:
@@ -238,7 +251,11 @@ def cube_geometry(mesh, centers, sx=1, sy=1, sz=1, flat=False):
         else:
             verts.extend([(x+dx*sx/2,y+dy*sy/2,z+dz*sz/2) for dx,dy,dz in
                           [(-1,-1,-1),(1,-1,-1),(1,1,-1),(-1,1,-1),(-1,-1,1),(1,-1,1),(1,1,1),(-1,1,1)]])
-            faces.extend([tuple(i+j for j in face) for face in [(0,3,2,1),(4,5,6,7),(0,1,5,4),(1,2,6,5),(2,3,7,6),(3,0,4,7)]])
+            cell=tuple(round(p/size,6) for p,size in zip((x,y,z),(sx,sy,sz)))
+            for face,delta in layouts:
+                if cells and tuple(round(cell[k]+delta[k],6) for k in range(3)) in cells:
+                    continue
+                faces.append(tuple(i+j for j in face))
     mesh.clear_geometry()
     mesh.from_pydata(verts,[],faces)
     mesh.update()
@@ -330,14 +347,9 @@ def celestial(scene, role, direction, scale, image, tilt):
     else:
         link(t,t.nodes[prefix+'Alpha'],0,blend,0)
         link(t,t.nodes[prefix+'Texture'],'Color',blend,2)
-    if role=='Sun':
-        source=t.nodes['Visible sky'].inputs['Color']
-        # sync() has just restored the selected base background input.
-        if source.links: t.links.new(source.links[0].from_socket,blend.inputs[1])
-        else:
-            for old in list(blend.inputs[1].links): t.links.remove(old)
-            blend.inputs[1].default_value=source.default_value[:]
-    else:
+    # Stars wire Base sky -> Star blend -> Sun once. Never disconnect and
+    # reconnect that path each frame while the render engine evaluates it.
+    if role != 'Sun':
         link(t,t.nodes['Sun sprite Blend'],0,blend,1)
         link(t,blend,0,t.nodes['Visible sky'],'Color')
     # Only the star contribution is occluded: keep the original additive glow
@@ -396,10 +408,10 @@ def star_map(scene):
     """
     from array import array
     p=scene.mc_env
-    signature=str(('directional-v2',p.stars_size,p.stars_count,p.stars_size_random))
+    signature=str(('directional-v3',p.stars_resolution,p.stars_size,p.stars_count,p.stars_size_random))
     image=next((im for im in bpy.data.images if im.get('mcenv_stars_owner')==p.owner_id),None)
     if image and image.get('mcenv_stars_signature')==signature: return image
-    width,height=4096,2048
+    width=int(p.stars_resolution); height=width//2
     pixels=array('f',[0])*(width*height*4)
     for d,half in star_directions(p):
         longitude=math.atan2(d.y,d.x); latitude=math.asin(d.z)
@@ -439,10 +451,15 @@ def star_map(scene):
             y=min(height-1,int((latitude/math.pi+.5)*height))
             k=(y*width+x)*4
             pixels[k]=pixels[k+1]=pixels[k+2]=pixels[k+3]=1
-    if image is None:
+    if image is None or tuple(image.size)!=(width,height):
+        # Packed images can retain the old pixel-buffer length after scale().
+        # Allocate the requested dimensions and remap only our owned mask.
+        old=image
         image=bpy.data.images.new('MCenv '+p.owner_id+' Star mask',width=width,height=height,alpha=True)
         image['mcenv_stars_owner']=p.owner_id
-    elif tuple(image.size)!=(width,height): image.scale(width,height)
+        if old:
+            old.user_remap(image)
+            bpy.data.images.remove(old)
     image.colorspace_settings.name='Non-Color'
     image.pixels.foreach_set(pixels); image.update(); image.pack()
     image['mcenv_stars_signature']=signature
@@ -485,12 +502,8 @@ def stars_setup(scene, night):
     t.nodes['Star rotation'].inputs['Angle'].default_value=-math.radians(p.rotation)
     t.nodes['Star tint'].inputs[2].default_value=rgba(p.night_stars)
     t.nodes['Star strength'].inputs[1].default_value=night*p.stars_strength if p.sky_mode=='MINECRAFT' and p.dimension=='OVERWORLD' else 0
-    # celestial() restored the selected base sky on the Sun input this update.
-    source=t.nodes['Sun sprite Blend'].inputs[1]; blend=t.nodes['Star blend']
-    if source.links: t.links.new(source.links[0].from_socket,blend.inputs[1])
-    else:
-        for old in list(blend.inputs[1].links): t.links.remove(old)
-        blend.inputs[1].default_value=source.default_value[:]
+    blend=t.nodes['Star blend']
+    link(t,t.nodes['Base sky'],0,blend,1)
     link(t,blend,0,t.nodes['Sun sprite Blend'],1)
     old=owned(scene,'Stars')
     if old:
@@ -569,7 +582,7 @@ def cloud_material(scene, faded):
 
 def clouds_setup(scene, seconds, c):
     p=scene.mc_env; o=object_for(scene,'Clouds')
-    sig=str(('v2',p.cloud_mode,p.cloud_size,p.cloud_blocks,p.cloud_thickness,p.cloud_coverage,p.cloud_seed,p.cloud_image.name if p.cloud_image else '',p.cloud_image.size[:] if p.cloud_image else ''))
+    sig=str(('v3',p.cloud_mode,p.cloud_size,p.cloud_blocks,p.cloud_thickness,p.cloud_coverage,p.cloud_seed,p.cloud_image.name if p.cloud_image else '',p.cloud_image.size[:] if p.cloud_image else ''))
     if o.get('signature') != sig:
         rng=random.Random(p.cloud_seed); centers=[]
         # Size adds one random block column on every side per step; Scale
@@ -590,7 +603,8 @@ def clouds_setup(scene, seconds, c):
                     val=field[iy][ix]*(1-u)*(1-v)+field[iy][ix+1]*u*(1-v)+field[iy+1][ix]*(1-u)*v+field[iy+1][ix+1]*u*v
                     keep=val>1-p.cloud_coverage
                 if keep: centers.append(((x-n/2+.5)*cell,(y-n/2+.5)*cell,0))
-        cube_geometry(o.data,centers,cell,cell,max(.001,p.cloud_thickness),p.cloud_mode=='FLAT' or p.cloud_thickness==0)
+        cube_geometry(o.data,centers,cell,cell,max(.001,p.cloud_thickness),p.cloud_mode=='FLAT' or p.cloud_thickness==0,
+                      cull_internal=p.cloud_mode=='NORMAL')
         o['signature']=sig
     o.location=(p.cloud_offset+seconds*p.cloud_speed,0,p.cloud_height)
     o.hide_render=not p.clouds or p.dimension!='OVERWORLD'; o.hide_viewport=o.hide_render
@@ -603,8 +617,12 @@ def clouds_setup(scene, seconds, c):
 def fog_setup(scene, sky):
     p=scene.mc_env; o=object_for(scene,'Fog')
     if not o.data.vertices: cube_geometry(o.data,[(0,0,0)])
-    span=2048
-    o.location=(0,0,p.fog_height/2); o.scale=(span,span,p.fog_height)
+    cam=scene.camera.matrix_world.translation if scene.camera else Vector((0,0,0))
+    # Beyond eight falloff lengths this volume is already optically opaque.
+    # Do not voxelize a fixed 2048-wide box for a one-block fog transition.
+    far=scene.camera.data.clip_end if scene.camera else 1024
+    radius=min(1024, max(32, far), max(32, p.fog_distance+8*p.fog_size))
+    o.location=(cam.x,cam.y,p.fog_height/2); o.scale=(2*radius,2*radius,p.fog_height)
     o.hide_render=not p.fog; o.hide_viewport=not p.fog; o.display_type='WIRE'
     m=material(scene,'Fog'); put_mat(o,m); t=m.node_tree
     if not t.nodes.get('Volume'):
@@ -617,16 +635,26 @@ def fog_setup(scene, sky):
         subtract=math_node(t,'Start','SUBTRACT'); link(t,dist,'Value',subtract,0)
         divide=math_node(t,'Falloff','DIVIDE'); divide.use_clamp=True; link(t,subtract,0,divide,0)
         density=math_node(t,'Density','MULTIPLY'); link(t,divide,0,density,0); link(t,density,0,vol,'Density')
-    cam=scene.camera.matrix_world.translation if scene.camera else Vector((0,0,0))
     t.nodes['Camera distance'].inputs[1].default_value=cam
     t.nodes['Start'].inputs[1].default_value=p.fog_distance
-    t.nodes['Falloff'].inputs[1].default_value=p.fog_size
-    t.nodes['Density'].inputs[1].default_value=3/p.fog_size
+    size=max(1.,float(p.fog_size))
+    t.nodes['Falloff'].inputs[1].default_value=size
+    t.nodes['Density'].inputs[1].default_value=3/size
+    # This is atmosphere, not a smoke-domain material. Avoid implicit grids.
+    for name in ('Density Attribute','Color Attribute','Temperature Attribute'):
+        socket=t.nodes['Volume'].inputs.get(name)
+        if socket is not None: socket.default_value=''
     t.nodes['Volume'].inputs['Color'].default_value=rgba(p.fog_object_color if p.fog_custom_object else sky)
 
 
-def sync(scene):
+def sync(scene, render_frame=False):
     if not hasattr(scene,'mc_env'): return
+    ptr=scene.as_pointer()
+    if _RENDERING and not render_frame:
+        # RNA UI callbacks must not alter meshes/node trees on a render job.
+        _PENDING.add(ptr)
+        return
+    if ptr in _BUSY: return
     # Native world textures share the existing biome resolver even when the
     # sky/environment has not been created. Six cached colors, not a mesh scan.
     from .world_import import sync_native_tints
@@ -658,7 +686,7 @@ def sync(scene):
         if other_dimension:
             ambient.inputs[0].default_value=rgba(rgb('685454' if p.dimension=='NETHER' else '66616f'))
         t.nodes['Rotation'].inputs['Angle'].default_value=math.radians(p.rotation+p.background_rotation)
-        visible=t.nodes['Visible sky']
+        base=t.nodes['Base sky'].inputs[1]
         desired=None
         if p.dimension=='END' and p.sky_mode=='MINECRAFT':
             desired=end_sky_setup(scene)
@@ -670,9 +698,11 @@ def sync(scene):
                 iw,ih=p.background_image.size[:]
                 aspect=(scene.render.resolution_x/scene.render.resolution_y)/(iw/max(1,ih))
             t.nodes['Image aspect'].inputs[1].default_value=(aspect,1,1)
-        for l in list(visible.inputs['Color'].links): t.links.remove(l)
-        if desired is not None: link(t,desired,'Color',visible,'Color')
-        else: visible.inputs['Color'].default_value=rgba(sky)
+        if desired is not None:
+            link(t,desired,'Color',t.nodes['Base sky'],1)
+        else:
+            for edge in list(base.links): t.links.remove(edge)
+            base.default_value=rgba(sky)
         a=(hour-6)*math.tau/24; heading=math.radians(p.rotation)
         direction=Vector((math.cos(a)*math.cos(heading),math.cos(a)*math.sin(heading),math.sin(a)))
         for role,d,energy,c,angle in [('Sunlight',direction,p.sun_strength*daylight,mix(p.day_sunlight,rgb('ffad66'),twilight*.65),p.sun_angle),('Moonlight',-direction,p.night_strength*night,rgb('a9c2ff'),p.moon_angle)]:
@@ -917,20 +947,63 @@ def remove_animation(scene,obj):
 
 @persistent
 def frame_update(scene, *args):
-    sync(scene)
+    # Animated settings and camera/object matrices are current only after
+    # evaluation. Keep that phase for correct animation, but use the locked
+    # render lifecycle and idempotent graph links rather than rebuilding them.
+    sync(scene, render_frame=True)
+
+
+@persistent
+def render_begin(scene, *args):
+    ptr=scene.as_pointer()
+    if ptr in _RENDERING: return
+    if not scene.mc_env.enabled: return
+    sync(scene)  # Build/migrate data before the render acquires it.
+    _RENDERING[ptr]=bool(scene.render.use_lock_interface)
+    scene.render.use_lock_interface=True
+
+
+def flush_pending():
+    if _RENDERING or bpy.app.is_job_running('RENDER'): return .1
+    pending=set(_PENDING); _PENDING.clear()
+    for scene in bpy.data.scenes:
+        if scene.as_pointer() in pending: sync(scene)
+    return None
+
+
+@persistent
+def render_end(scene, *args):
+    ptr=scene.as_pointer()
+    previous=_RENDERING.pop(ptr,None)
+    if previous is not None: scene.render.use_lock_interface=previous
+    if _PENDING and not bpy.app.timers.is_registered(flush_pending):
+        bpy.app.timers.register(flush_pending,first_interval=.1)
 
 
 @persistent
 def load_update(*args):
+    _RENDERING.clear(); _PENDING.clear(); _BUSY.clear()
     for scene in bpy.data.scenes: sync(scene)
 
 
+def handler_pairs():
+    return ((bpy.app.handlers.frame_change_post,frame_update),
+            (bpy.app.handlers.load_post,load_update),
+            (bpy.app.handlers.render_init,render_begin),
+            (bpy.app.handlers.render_complete,render_end),
+            (bpy.app.handlers.render_cancel,render_end))
+
+
 def register():
-    if frame_update not in bpy.app.handlers.frame_change_post: bpy.app.handlers.frame_change_post.append(frame_update)
-    if load_update not in bpy.app.handlers.load_post: bpy.app.handlers.load_post.append(load_update)
+    for items,func in handler_pairs():
+        if func not in items: items.append(func)
 
 
 def unregister():
-    for items,func in [(bpy.app.handlers.frame_change_post,frame_update),(bpy.app.handlers.load_post,load_update)]:
+    for scene in bpy.data.scenes:
+        previous=_RENDERING.get(scene.as_pointer())
+        if previous is not None: scene.render.use_lock_interface=previous
+    for items,func in handler_pairs():
         if func in items: items.remove(func)
-    _BUSY.clear(); _ERRORS.clear()
+    if bpy.app.timers.is_registered(flush_pending): bpy.app.timers.unregister(flush_pending)
+    _BUSY.clear(); _ERRORS.clear(); _RENDERING.clear(); _PENDING.clear()

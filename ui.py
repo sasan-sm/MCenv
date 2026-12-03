@@ -9,7 +9,7 @@ def section_fields(p, section):
     if section=='sky':
         if p.sky_mode=='CUSTOM':
             return ['sky_mode','background_image','background_type','background_stretch' if p.background_type=='IMAGE' else 'background_rotation','twilight']
-        return ['sky_mode','sun_texture_set','sun_image','sun_tilt','sun_scale','moon_texture_set','moon_image','moon_phase','moon_tilt','moon_scale','stars_count','stars_size','stars_size_random','stars_strength','twilight']
+        return ['sky_mode','sun_texture_set','sun_image','sun_tilt','sun_scale','moon_texture_set','moon_image','moon_phase','moon_tilt','moon_scale','stars_resolution','stars_count','stars_size','stars_size_random','stars_strength','twilight']
     if section=='cloud': return ['cloud_mode','cloud_image','cloud_speed','cloud_offset','cloud_height','cloud_size','cloud_blocks','cloud_thickness','cloud_coverage','cloud_seed']
     if section=='ground': return ['ground_follow_biome','ground_image']
     if section=='fog':
