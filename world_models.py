@@ -171,6 +171,8 @@ class Resources:
         self.json_cache = {}
         self.model_cache = {}
         self.faces_cache = {}
+        self.variant_groups_cache = {}
+        self.static_faces_cache = {}
         self.opacity_cache = {}
         self.fluid_cache = {}
         self.missing = set()
@@ -269,21 +271,55 @@ class Resources:
             choice -= weight
         return models[-1]
 
+    def variant_groups(self, state):
+        """Compile matching selectors and weights once per blockstate, not voxel."""
+        if state not in self.variant_groups_cache:
+            props = self.properties(state)
+            definition = self.json(resource_path(state[0], 'blockstates'))
+            matched = []
+            for selector, models in definition.get('variants', {}).items():
+                conditions = dict(part.split('=', 1) for part in selector.split(',') if '=' in part)
+                if self.matches(conditions, props):
+                    matched.append(models)
+                    break
+            for part in definition.get('multipart', []):
+                if self.matches(part.get('when', {}), props):
+                    matched.append(part['apply'])
+            groups = []
+            for models in matched:
+                choices = tuple(models) if isinstance(models, list) else (models,)
+                if not choices:
+                    raise ValueError('Empty blockstate model alternatives')
+                total, cumulative = 0, []
+                for model in choices:
+                    total += max(1, int(model.get('weight', 1))) if len(choices) > 1 else 1
+                    cumulative.append(total)
+                groups.append((choices, tuple(cumulative), total))
+            self.variant_groups_cache[state] = tuple(groups)
+        return self.variant_groups_cache[state]
+
+    def variant_selection(self, state, position=None):
+        """Finite integer cache key; never serialize models for each world cell."""
+        groups = self.variant_groups(state)
+        random_value = None
+        indices, variants = [], []
+        for choices, cumulative, total in groups:
+            index = 0
+            if position is not None and len(choices) > 1:
+                if random_value is None:
+                    seed = (self.position_seed(position) ^ 0x5DEECE66D) & ((1 << 48)-1)
+                    for _ in range(2):
+                        seed = (seed * 0x5DEECE66D + 11) & ((1 << 48)-1)
+                    value = seed >> 16
+                    random_value = abs(value - (1 << 32) if value & (1 << 31) else value)
+                choice = random_value % total
+                index = next(i for i, end in enumerate(cumulative) if choice < end)
+            indices.append(index)
+            variants.append(choices[index])
+        return tuple(indices), variants
+
     def variants(self, state, position=None):
-        name, values = state
-        props = self.properties(state)
-        definition = self.json(resource_path(name, 'blockstates'))
-        result = []
-        for selector, models in definition.get('variants', {}).items():
-            conditions = dict(part.split('=', 1) for part in selector.split(',') if '=' in part)
-            if self.matches(conditions, props):
-                result.append(self.choose_variant(models, position))
-                break
-        for part in definition.get('multipart', []):
-            if self.matches(part.get('when', {}), props):
-                models = part['apply']
-                result.append(self.choose_variant(models, position))
-        return result
+        return self.variant_selection(state, position)[1]
 
     @staticmethod
     def rotate(point, axis, angle, origin=(.5,.5,.5), rescale=False):
@@ -339,16 +375,24 @@ class Resources:
                  dot(u,tv)*(a-.5)+dot(v,tv)*(b-.5)+.5) for a,b in coords]
 
     def faces(self, state, position=None):
-        variants = self.variants(state, position)
-        # Cache the finite model combination, NOT every world coordinate. A
-        # million grass blocks still share at most four rotated model results.
-        key = (state, json.dumps(variants, sort_keys=True, separators=(',', ':')))
-        if key in self.faces_cache:
-            return self.faces_cache[key]
+        if state in self.static_faces_cache:
+            return self.static_faces_cache[state]
+        signature, variants = self.variant_selection(state, position)
+        # Cache finite model-choice indices, never absolute world coordinates.
+        # Single-model blocks regain the direct state lookup used by 1.2.5.
+        key = (state, signature)
+        if key not in self.faces_cache:
+            self.faces_cache[key] = self.build_faces(state, variants)
+        result = self.faces_cache[key]
+        if all(len(choices) == 1 for choices, _, _ in self.variant_groups(state)):
+            self.static_faces_cache[state] = result
+        return result
+
+    def build_faces(self, state, variants):
+        """Bake geometry/UVs only on a selected model-combination cache miss."""
         if state[0] == 'minecraft:bubble_column':
             # Its visible surface belongs to the contained water, not a cube
             # fallback for a deliberately special-rendered block.
-            self.faces_cache[key] = ()
             return ()
         result, emitting = [], []
         fluid = state[0].split(':')[-1]
@@ -409,14 +453,12 @@ class Resources:
         result = mark_reverse_planes(merge_emission_faces(merge_overlays(result), emitting))
         if not result and models and all(not m.get('_mcenv_missing') and not m.get('_mcenv_builtin') for m in models):
             # Explicit empty models (e.g. invisible blocks) must stay empty.
-            self.faces_cache[key] = ()
             return ()
         if not result:
             self.missing.add(state[0])
             result = [(points, ((0,0),(1,0),(1,1),(0,1)), '', direction, False)
                       for direction, points in FACE_VERTICES.items()]
-        self.faces_cache[key] = tuple(result)
-        return self.faces_cache[key]
+        return tuple(result)
 
     def fluid_kind(self, state):
         """Java keeps water as a fluid state inside aquatic/waterlogged blocks."""
