@@ -235,7 +235,41 @@ class Resources:
         props.update(state[1])
         return props
 
-    def variants(self, state):
+    @staticmethod
+    def position_seed(position):
+        """Java BlockPos/Mth coordinate hash; independent of Python's hash salt."""
+        x, y, z = (int(v) for v in position)
+        def signed(value, bits):
+            value &= (1 << bits) - 1
+            return value - (1 << bits) if value & (1 << (bits-1)) else value
+        value = signed(x * 3129871, 32) ^ (z * 116129781) ^ y
+        value = signed(value * value * 42317861 + value * 11, 64)
+        return value >> 16
+
+    @classmethod
+    def choose_variant(cls, models, position):
+        if not isinstance(models, list):
+            return models
+        if not models:
+            raise ValueError('Empty blockstate model alternatives')
+        if position is None or len(models) == 1:
+            return models[0]
+        weights = [max(1, int(model.get('weight', 1))) for model in models]
+        # Legacy Java RandomSource nextLong() low signed int, used by weighted
+        # baked models. Re-seed per block so loading order/chunking never matters.
+        seed = (cls.position_seed(position) ^ 0x5DEECE66D) & ((1 << 48)-1)
+        for _ in range(2):
+            seed = (seed * 0x5DEECE66D + 11) & ((1 << 48)-1)
+        value = seed >> 16
+        value = value - (1 << 32) if value & (1 << 31) else value
+        choice = abs(value) % sum(weights)
+        for model, weight in zip(models, weights):
+            if choice < weight:
+                return model
+            choice -= weight
+        return models[-1]
+
+    def variants(self, state, position=None):
         name, values = state
         props = self.properties(state)
         definition = self.json(resource_path(name, 'blockstates'))
@@ -243,12 +277,12 @@ class Resources:
         for selector, models in definition.get('variants', {}).items():
             conditions = dict(part.split('=', 1) for part in selector.split(',') if '=' in part)
             if self.matches(conditions, props):
-                result.append(models[0] if isinstance(models, list) else models)
+                result.append(self.choose_variant(models, position))
                 break
         for part in definition.get('multipart', []):
             if self.matches(part.get('when', {}), props):
                 models = part['apply']
-                result.append(models[0] if isinstance(models, list) else models)
+                result.append(self.choose_variant(models, position))
         return result
 
     @staticmethod
@@ -284,13 +318,37 @@ class Resources:
         self.warnings.add('Overdeep texture reference')
         return ''
 
-    def faces(self, state):
-        if state in self.faces_cache:
-            return self.faces_cache[state]
+    @classmethod
+    def locked_uv(cls, coords, direction, variant):
+        """Keep UV axes in world orientation for blockstate x/y quarter turns."""
+        points = FACE_VERTICES[direction]
+        u = tuple(points[1][i]-points[0][i] for i in range(3))
+        v = tuple(points[3][i]-points[0][i] for i in range(3))
+        normal = DIRECTIONS[direction]
+        for axis in ('x','y'):
+            angle = -variant.get(axis, 0)
+            u = cls.rotate(u,axis,angle,(0,0,0))
+            v = cls.rotate(v,axis,angle,(0,0,0))
+            normal = cls.rotate(normal,axis,angle,(0,0,0))
+        target = next((d for d,n in DIRECTIONS.items() if n == tuple(round(c) for c in normal)), direction)
+        basis = FACE_VERTICES[target]
+        tu = tuple(basis[1][i]-basis[0][i] for i in range(3))
+        tv = tuple(basis[3][i]-basis[0][i] for i in range(3))
+        dot = lambda a,b: round(sum(x*y for x,y in zip(a,b)))
+        return [(dot(u,tu)*(a-.5)+dot(v,tu)*(b-.5)+.5,
+                 dot(u,tv)*(a-.5)+dot(v,tv)*(b-.5)+.5) for a,b in coords]
+
+    def faces(self, state, position=None):
+        variants = self.variants(state, position)
+        # Cache the finite model combination, NOT every world coordinate. A
+        # million grass blocks still share at most four rotated model results.
+        key = (state, json.dumps(variants, sort_keys=True, separators=(',', ':')))
+        if key in self.faces_cache:
+            return self.faces_cache[key]
         if state[0] == 'minecraft:bubble_column':
             # Its visible surface belongs to the contained water, not a cube
             # fallback for a deliberately special-rendered block.
-            self.faces_cache[state] = ()
+            self.faces_cache[key] = ()
             return ()
         result, emitting = [], []
         fluid = state[0].split(':')[-1]
@@ -300,13 +358,11 @@ class Resources:
                 self.warnings.add('Fluid surfaces are block-aligned approximations; exact flowing slopes are not implemented')
                 result = [(points, ((0,0),(1,0),(1,1),(0,1)), texture, direction, fluid == 'water')
                           for direction, points in FACE_VERTICES.items()]
-        variants = [] if result else self.variants(state)
+        variants = [] if result else variants
         models = []
         for variant in variants:
             model = self.model(variant['model'])
             models.append(model)
-            if variant.get('uvlock'):
-                self.warnings.add('UV lock is approximated on rotated models')
             textures = model.get('textures', {})
             for element in model.get('elements', []):
                 lo = tuple(v / 16 for v in element.get('from', (0,0,0)))
@@ -342,6 +398,8 @@ class Resources:
                     coords = [(u0/16,1-v1/16),(u1/16,1-v1/16),(u1/16,1-v0/16),(u0/16,1-v0/16)]
                     turns = (face.get('rotation', 0) // 90) % 4
                     coords = coords[turns:] + coords[:turns]
+                    if variant.get('uvlock'):
+                        coords = self.locked_uv(coords, direction, variant)
                     resolved = (tuple(points), tuple(coords), texture, cull, 'tintindex' in face)
                     light = max(0, min(15, float(element.get('light_emission', 0))))
                     if light:
@@ -351,14 +409,14 @@ class Resources:
         result = mark_reverse_planes(merge_emission_faces(merge_overlays(result), emitting))
         if not result and models and all(not m.get('_mcenv_missing') and not m.get('_mcenv_builtin') for m in models):
             # Explicit empty models (e.g. invisible blocks) must stay empty.
-            self.faces_cache[state] = ()
+            self.faces_cache[key] = ()
             return ()
         if not result:
             self.missing.add(state[0])
             result = [(points, ((0,0),(1,0),(1,1),(0,1)), '', direction, False)
                       for direction, points in FACE_VERTICES.items()]
-        self.faces_cache[state] = tuple(result)
-        return self.faces_cache[state]
+        self.faces_cache[key] = tuple(result)
+        return self.faces_cache[key]
 
     def fluid_kind(self, state):
         """Java keeps water as a fluid state inside aquatic/waterlogged blocks."""
@@ -374,14 +432,14 @@ class Resources:
             self.fluid_cache[state] = value
         return self.fluid_cache[state]
 
-    def components(self, state):
+    def components(self, state, position=None):
         """Separate plant/block geometry from the water occupying its cell."""
-        result = [(state, self.faces(state))]
+        result = [(state, self.faces(state, position))]
         if self.fluid_kind(state) == 'water' and state[0] != 'minecraft:water':
             result.append((WATER_STATE, self.faces(WATER_STATE)))
         return result
 
-    def surfaces(self, state, neighbor, cull_solid=True):
+    def surfaces(self, state, neighbor, cull_solid=True, position=None):
         """One visibility pipeline for import and preview, including fluid cells.
 
         `neighbor(direction)` must return air outside the selected Y/XYZ bounds.
@@ -389,7 +447,7 @@ class Resources:
         cells cannot leave boxed holes or duplicated internal water walls.
         """
         nearby = {}
-        for component, faces in self.components(state):
+        for component, faces in self.components(state, position):
             liquid = component[0] in ('minecraft:water', 'minecraft:lava')
             for face in faces:
                 direction = face[3]
@@ -424,6 +482,23 @@ class Resources:
         # Never cull against approximated or translucent models.
         if any(token in name for token in ('glass','leaves','water','lava','ice','slime','honey','barrier')):
             return False
+        # A random alternative may be smaller/empty even if the first model
+        # is a cube. Never hide its neighbor using only that first model's shape.
+        definition = self.json(resource_path(state[0], 'blockstates'))
+        alternatives = list(definition.get('variants', {}).values())
+        alternatives.extend(part['apply'] for part in definition.get('multipart', []))
+        for choices in alternatives:
+            if not isinstance(choices, list) or len(choices) < 2:
+                continue
+            for variant in choices:
+                elements = self.model(variant['model']).get('elements', [])
+                if (not elements or any(variant.get(axis,0) % 90 for axis in ('x','y'))
+                        or any(tuple(e.get('from',(0,0,0))) != (0,0,0)
+                               or tuple(e.get('to',(16,16,16))) != (16,16,16)
+                               or e.get('rotation') for e in elements)
+                        or {d for e in elements for d,f in e.get('faces',{}).items()
+                            if f.get('cullface') == d} != set(DIRECTIONS)):
+                    return False
         faces = self.faces(state)
         if state[0] in self.missing:
             return False
