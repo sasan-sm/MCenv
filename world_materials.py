@@ -141,7 +141,7 @@ def prepare_material(owner, mat, texture, state, tint):
     out = nodes.new('ShaderNodeOutputMaterial')
     shader = nodes.new('ShaderNodeBsdfPrincipled')
     links.new(shader.outputs['BSDF'], out.inputs['Surface'])
-    shader.inputs['Roughness'].default_value = .7
+    shader.inputs['Roughness'].default_value = 1
     shader.inputs['Base Color'].default_value = (.7, .08, .7, 1)
     mat.diffuse_color = (.7, .08, .7, 1)
     mat.use_backface_culling = True

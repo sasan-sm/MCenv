@@ -26,11 +26,6 @@ class MCENV_WorldEntry(bpy.types.PropertyGroup):
     error: StringProperty()
 
 
-def update_tint_mode(self, context):
-    from .engine import sync
-    sync(self.id_data)
-
-
 class MCENV_WorldSettings(bpy.types.PropertyGroup):
     saves: StringProperty(name='Minecraft saves', subtype='DIR_PATH', default=str(minecraft_home() / 'saves'))
     worlds: CollectionProperty(type=MCENV_WorldEntry)
@@ -63,7 +58,6 @@ class MCENV_WorldSettings(bpy.types.PropertyGroup):
     preview_low: IntProperty(name='Preview Min Y', default=-64, min=-2048, max=2047)
     preview_high: IntProperty(name='Preview Max Y', default=319, min=-2048, max=2047)
     preview_selecting: BoolProperty(default=False, options={'SKIP_SAVE'})
-    tint_mode: EnumProperty(name='Biome tint response', default='MCPREP', items=[('MCPREP','MCprep-like (brighter)','Use display RGB biome values as shader multipliers, like MCprep Add Color; does not change scene color management'),('LINEAR','Linear (1.2.5)','Use physically linear biome multipliers, matching MCenv 1.2.5')], update=update_tint_mode)
     tint_grass: FloatVectorProperty(size=3, default=(1,1,1), options={'HIDDEN'})
     tint_foliage: FloatVectorProperty(size=3, default=(1,1,1), options={'HIDDEN'})
     tint_water: FloatVectorProperty(size=3, default=(1,1,1), options={'HIDDEN'})
@@ -79,10 +73,6 @@ def sync_native_tints(scene):
     from .engine import biome_color
     for kind in ('grass','foliage','water','spruce','birch','dry_foliage'):
         value = biome_color(scene.mc_env, kind.upper())
-        if scene.mcenv_world.tint_mode == 'MCPREP':
-            # MCprep writes its display-RGB palette directly to Add Color.
-            # Invert our linear palette conversion exactly once, not textures.
-            value = tuple(12.92*v if v <= .0031308 else 1.055*v**(1/2.4)-.055 for v in value)
         current = getattr(scene.mcenv_world, 'tint_' + kind)
         if any(abs(current[i] - value[i]) > 1e-6 for i in range(3)):
             setattr(scene.mcenv_world, 'tint_' + kind, value)
@@ -724,7 +714,6 @@ class MCENV_PT_sidebar(bpy.types.Panel):
         layout.operator('mcenv.import_world_obj',icon='FILE_3D')
         layout.label(text='OBJ cannot recover original block IDs.')
         box = layout.box(); box.label(text='Native world materials', icon='MATERIAL')
-        box.prop(s, 'tint_mode')
         box.prop(s, 'material_scope')
         box.operator('mcenv.apply_world_materials', icon='MATERIAL')
         box.operator('mcenv.swap_texture_pack', icon='FILE_REFRESH')
