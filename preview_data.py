@@ -138,7 +138,7 @@ def preview_chunk(reader, cx, cz, origin, low, high, face_limit, resources=None)
                             return states[indices[ny*256+nz*16+nx]]
                         return reader.block(x+dx,y+dy,z+dz)
                     if resources:
-                        surfaces = resources.surfaces(block, neighbor)
+                        surfaces = resources.surfaces(block, neighbor, position=(x,y,z))
                     else:
                         surfaces = ((block,(points,None,None,direction,False))
                                     for direction,points in FACE_VERTICES.items()
