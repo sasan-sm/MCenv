@@ -98,8 +98,9 @@ def layout_material_nodes(mat):
     nodes = list(mat.node_tree.nodes)
     links = list(mat.node_tree.links)
     if len(nodes) <= 7 and all(n.type not in ('VECT_MATH', 'NEW_GEOMETRY') for n in nodes):
-        placements = {'TEX_IMAGE': (-700,240,240), 'RGB': (-700,-180,230),
-                      'MIX_RGB': (-340,180,190), 'MATH': (-340,-170,190),
+        placements = {'TEX_IMAGE': (-1000,240,240), 'RGB': (-1000,-180,230),
+                      'MIX_RGB': (-660,180,190), 'MATH': (-660,-170,190),
+                      'GROUP': (-320,240,210),
                       'BSDF_PRINCIPLED': (0,240,240), 'OUTPUT_MATERIAL': (360,240,190)}
         if len({n.type for n in nodes}) == len(nodes):
             for node in nodes:
@@ -211,5 +212,8 @@ def prepare_material(owner, mat, texture, state, tint):
             links.new(alpha, gate.inputs[0]); links.new(front.outputs[0], gate.inputs[1])
             alpha = gate.outputs[0]
         links.new(alpha, shader.inputs['Alpha'])
+    from .appearance import finish
+    name = state[0].split(':')[-1]
+    finish(owner.scene, mat, reflective=any(x in name for x in ('water','glass','ice','iron','gold','copper')))
     layout_material_nodes(mat)
     return mat
