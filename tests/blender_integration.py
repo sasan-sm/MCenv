@@ -259,7 +259,10 @@ with tempfile.TemporaryDirectory(prefix='mcenv_test_') as temp:
     s.min_x=s.max_x=s.min_y=s.max_y=s.min_z=s.max_z=0
     s.resources=str(resources); s.mode='CHUNKS'
     check(bpy.ops.mcenv.import_world()=={'FINISHED'},'Tinted JSON block model import')
-    check(any(mat.node_tree and mat.node_tree.animation_data and mat.node_tree.animation_data.drivers for mat in bpy.data.materials),'Biome tint connected to original scene settings')
+    check(all(not mat.node_tree.animation_data or not mat.node_tree.animation_data.drivers
+              for c in import_collections() if c['mcenv_source']==s.folder
+              for obj in c.objects for mat in obj.data.materials),
+          'Already-colored fixture image is not double-tinted (MCprep policy)')
     p=bpy.context.scene.mc_env
     p.biome='DESERT'
     expected=addon.engine.biome_color(p,'GRASS')
@@ -315,8 +318,8 @@ with tempfile.TemporaryDirectory(prefix='mcenv_test_') as temp:
               for mat in native.objects[0].data.materials),'Native matte roughness matches MCprep 0.7')
     check(all(mat.node_tree.nodes.get('Principled BSDF').inputs['Specular IOR Level'].default_value==0
               for mat in native.objects[0].data.materials),'Native block shading avoids a washed-out white specular lobe')
-    check(all(any(n.get('mcenv_color_finish') for n in mat.node_tree.nodes)
-              for mat in native.objects[0].data.materials),'Native imports share the scene color finish')
+    check(all(not any(n.get('mcenv_color_finish') for n in mat.node_tree.nodes)
+              for mat in native.objects[0].data.materials),'Neutral native imports have no redundant color finish')
     # Handler phase must not introduce one-frame lag for keyframed settings
     # or the active camera (pre-evaluation handlers see the previous pose).
     for frame,strength,x in ((1,.5,2),(2,3,7)):

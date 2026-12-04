@@ -46,17 +46,21 @@ with tempfile.TemporaryDirectory(prefix='mcenv_surfaces_') as temp:
     owner=SimpleNamespace(scene=scene,resources=resources,images=[],image_cache={},missing_textures=set())
     mat=bpy.data.materials.new('Layout regression')
     top_texture = 'minecraft:block/grass_block_top' if os.environ.get('MCENV_TEST_CLIENT') else 'minecraft:block/stone'
+    if not os.environ.get('MCENV_TEST_CLIENT'):
+        gray = bpy.data.images.new('Synthetic gray grass', width=2, height=2)
+        gray.pixels[:] = [.5,.5,.5,1]*4
+        owner.image_cache[top_texture] = gray
     wm.prepare_material(owner,mat,top_texture,('minecraft:grass_block',()),True)
     nodes=list(mat.node_tree.nodes)
     check(len({tuple(n.location) for n in nodes})==len(nodes),'No generated shader nodes share a location')
     check(all(n.width>=190 for n in nodes),'Readable default node widths')
     tex=next(n for n in nodes if n.type=='TEX_IMAGE')
-    rgb=next(n for n in nodes if n.type=='RGB')
-    mix=next(n for n in nodes if n.type=='MIX_RGB')
+    mix=next(n for n in nodes if n.type=='MIX')
     bsdf=next(n for n in nodes if n.type=='BSDF_PRINCIPLED')
     output=next(n for n in nodes if n.type=='OUTPUT_MATERIAL')
     check(tex.location.x < mix.location.x < bsdf.location.x < output.location.x,'Texture -> multiply -> BSDF -> output flows left to right')
-    check(rgb.location.y < tex.location.y,'Biome tint is placed below the texture')
+    check(len(nodes)==4 and not mix.inputs[7].is_linked,
+          'Reference graph has four nodes and biome tint directly on Mix B')
 
     fire=('minecraft:firefly_bush',())
     resolved=resources.faces(fire)
