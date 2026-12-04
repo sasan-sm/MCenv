@@ -156,6 +156,14 @@ class MCENV_PT_environment(bpy.types.Panel):
         section(layout,p,'wind','Wind','wind')
         section(layout,p,'tools','Blender tools')
         if p.fold_tools:
+            box=layout.box(); box.label(text='Texture Shaders',icon='MATERIAL')
+            box.prop(p,'material_saturation')
+            box.operator('mcenv.finish_materials',icon='SHADING_RENDERED')
+            box.operator('mcenv.restore_finish',icon='LOOP_BACK')
+            box.label(text='Native imports use this finish automatically.')
+            box.label(text='Neutral saturation: 1.00; vivid default: 1.12.')
+            from .wireframes import draw as draw_wireframes
+            draw_wireframes(layout,context.scene)
             layout.operator('mcenv.bind_wind',icon='MOD_WAVE'); layout.operator('mcenv.remove_wind')
             row=layout.row(align=True); row.operator('mcenv.import_preset',text='Import preset'); row.operator('mcenv.export_preset',text='Export preset')
             layout.label(text='Image files are saved with .blend, not presets.',icon='INFO')

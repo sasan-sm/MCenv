@@ -6,12 +6,14 @@ bl_info = {
     "category": "Lighting",
 }
 
-from . import properties, engine, operators, ui, overlay, preferences, world_import, world_preview
+from . import properties, engine, operators, ui, overlay, preferences, world_import, world_preview, appearance, wireframes
 
 
 def register():
     properties.register()
     operators.register()
+    appearance.register()
+    wireframes.register()
     ui.register()
     world_import.register()
     world_preview.register()
@@ -27,5 +29,7 @@ def unregister():
     preferences.unregister()
     engine.unregister()
     ui.unregister()
+    wireframes.unregister()
+    appearance.unregister()
     operators.unregister()
     properties.unregister()

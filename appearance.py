@@ -1,0 +1,159 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Scene-local color finishing. MCprep reference: generate.matgen_cycles_simple.
+
+Only the untextured specular lobe is disabled, not the color-managed texture.
+No exposure, view transform, image pixels, alpha or normal links are changed.
+"""
+import bpy
+
+
+def style_group(scene):
+    p = scene.mc_env
+    group = p.appearance_group
+    if group is None:
+        group = bpy.data.node_groups.new('MCenv Color Finish', 'ShaderNodeTree')
+        group.interface.new_socket(name='Color', in_out='INPUT', socket_type='NodeSocketColor')
+        group.interface.new_socket(name='Color', in_out='OUTPUT', socket_type='NodeSocketColor')
+        inp = group.nodes.new('NodeGroupInput')
+        out = group.nodes.new('NodeGroupOutput')
+        hsv = group.nodes.new('ShaderNodeHueSaturation')
+        hsv.name = 'Saturation'
+        inp.location, hsv.location, out.location = (-250, 0), (0, 0), (250, 0)
+        group.links.new(inp.outputs['Color'], hsv.inputs['Color'])
+        group.links.new(hsv.outputs['Color'], out.inputs['Color'])
+        p.appearance_group = group
+    group.nodes['Saturation'].inputs['Saturation'].default_value = p.material_saturation
+    return group
+
+
+def update(self, context):
+    from . import engine
+    if context is not None and engine._RENDERING:
+        engine._PENDING.add(self.id_data.as_pointer())
+        return
+    group = self.appearance_group
+    if group and group.nodes.get('Saturation'):
+        socket = group.nodes['Saturation'].inputs['Saturation']
+        if abs(socket.default_value - self.material_saturation) > 1e-6:
+            socket.default_value = self.material_saturation
+
+
+def finish(scene, material, reflective=False):
+    tree = material.node_tree
+    group = style_group(scene)
+    for shader in list(tree.nodes):
+        if shader.type != 'BSDF_PRINCIPLED':
+            continue
+        # PBR maps and intentionally reflective water/glass are preserved.
+        rough = shader.inputs['Roughness']
+        if not rough.is_linked and not reflective:
+            rough.default_value = .7
+        spec = shader.inputs.get('Specular IOR Level') or shader.inputs.get('Specular')
+        if spec is not None and not spec.is_linked and not reflective:
+            spec.default_value = 0
+        socket = shader.inputs['Base Color']
+        if socket.is_linked and socket.links[0].from_node.get('mcenv_color_finish'):
+            continue
+        node = tree.nodes.new('ShaderNodeGroup')
+        node.node_tree = group
+        node.name = 'MCenv Color Finish'
+        node.label = 'MCenv saturation (1 = neutral)'
+        node['mcenv_color_finish'] = True
+        node.location = (shader.location.x - 240, shader.location.y + 80)
+        if socket.is_linked:
+            tree.links.new(socket.links[0].from_socket, node.inputs['Color'])
+        else:
+            node.inputs['Color'].default_value = socket.default_value[:]
+        tree.links.new(node.outputs['Color'], socket)
+
+
+class MCENV_OT_finish_materials(bpy.types.Operator):
+    bl_idname = 'mcenv.finish_materials'
+    bl_label = 'Improve Selected Shaders'
+    bl_description = 'Use MCprep-style matte shading and adjustable saturation on owned copies; preserve texture, alpha, normals and PBR maps'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        scene, p = context.scene, context.scene.mc_env
+        if any(r.object in context.selected_objects for r in scene.mcenv_wireframe.objects if r.object):
+            self.report({'WARNING'}, 'Remove Wirframes from selected objects before preparing shaders, then add them again')
+            return {'CANCELLED'}
+        from .engine import owner
+        token = owner(scene)
+        records = {(r.object.as_pointer(), r.slot_index): i for i, r in enumerate(p.appearance_bindings) if r.object}
+        cache, count = {}, 0
+        for obj in list(context.selected_objects):
+            if (obj.type != 'MESH' or obj.library or obj.override_library or obj.data.library
+                    or obj.get('mcenv_owner') or len(obj.users_scene) > 1):
+                continue
+            for index, slot in enumerate(obj.material_slots):
+                original = slot.material
+                if not original or not original.use_nodes:
+                    continue
+                if not any(n.type == 'BSDF_PRINCIPLED' for n in original.node_tree.nodes):
+                    continue
+                ri = records.get((obj.as_pointer(), index))
+                record = p.appearance_bindings[ri] if ri is not None else None
+                if record and record.bound == original:
+                    copy = original
+                else:
+                    copy = cache.get(original.as_pointer())
+                    if copy is None:
+                        copy = original.copy()
+                        copy.name = original.name + ' • MCenv Finish'
+                        copy['mcenv_finish_owner'] = token
+                        cache[original.as_pointer()] = copy
+                    if record is None:
+                        record = p.appearance_bindings.add()
+                        record.object, record.slot_index = obj, index
+                        records[(obj.as_pointer(), index)] = len(p.appearance_bindings) - 1
+                    record.original, record.original_link = original, slot.link
+                    slot.link, slot.material = 'OBJECT', copy
+                    record.bound = copy
+                name = str(original.get('mcenv_block', original.name)).lower()
+                reflective = any(x in name for x in ('water', 'glass', 'ice', 'metal', 'gold', 'iron', 'copper'))
+                finish(scene, copy, reflective)
+                count += 1
+        self.report({'INFO'}, f'Improved {count} slots; unsupported or shared-scene objects skipped')
+        return {'FINISHED'} if count else {'CANCELLED'}
+
+
+class MCENV_OT_restore_finish(bpy.types.Operator):
+    bl_idname = 'mcenv.restore_finish'
+    bl_label = 'Restore Selected Shaders'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        selected = {obj.as_pointer() for obj in context.selected_objects}
+        if any(r.object and r.object.as_pointer() in selected for r in context.scene.mcenv_wireframe.objects):
+            self.report({'WARNING'}, 'Remove Wirframes from selected objects before restoring shaders')
+            return {'CANCELLED'}
+        records = context.scene.mc_env.appearance_bindings
+        for i in range(len(records) - 1, -1, -1):
+            r = records[i]
+            if r.object and r.object.as_pointer() not in selected:
+                continue
+            mat = r.bound
+            if r.object and r.slot_index < len(r.object.material_slots):
+                slot = r.object.material_slots[r.slot_index]
+                if slot.material == mat:
+                    slot.link = 'DATA' if r.original_link == 'DATA' and r.object.data.materials[r.slot_index] == r.original else 'OBJECT'
+                    if slot.link == 'OBJECT':
+                        slot.material = r.original
+            records.remove(i)
+            if mat and mat.users == 0:
+                bpy.data.materials.remove(mat)
+        return {'FINISHED'}
+
+
+CLASSES = (MCENV_OT_finish_materials, MCENV_OT_restore_finish)
+
+
+def register():
+    for cls in CLASSES:
+        bpy.utils.register_class(cls)
+
+
+def unregister():
+    for cls in reversed(CLASSES):
+        bpy.utils.unregister_class(cls)

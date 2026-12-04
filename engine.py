@@ -658,6 +658,10 @@ def sync(scene, render_frame=False):
     # Native world textures share the existing biome resolver even when the
     # sky/environment has not been created. Six cached colors, not a mesh scan.
     from .world_import import sync_native_tints
+    from .appearance import update as update_appearance
+    from .wireframes import update as update_wireframes
+    update_appearance(scene.mc_env, None)
+    update_wireframes(scene.mcenv_wireframe, None)
     sync_native_tints(scene)
     if not scene.mc_env.enabled: return
     ptr=scene.as_pointer()
