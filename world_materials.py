@@ -11,6 +11,7 @@ import json
 import bpy
 
 from .world_models import resource_path, surface_definition, tint_kind
+from .shaders import color_mix, mix_sockets, principled_defaults, is_grayscale, category
 
 
 def load_image(owner, texture):
@@ -19,6 +20,7 @@ def load_image(owner, texture):
     raw = owner.resources.read(resource_path(texture, 'textures', '.png')) if texture else None
     if not raw:
         owner.missing_textures.add(texture)
+        owner.image_cache[texture] = None
         return None
     with tempfile.TemporaryDirectory(prefix='mcenv_') as folder:
         target = Path(folder) / (texture.split('/')[-1] + '.png')
@@ -33,12 +35,17 @@ def load_image(owner, texture):
     return image
 
 
-def texture_node(owner, nodes, links, texture):
+def texture_node(owner, nodes, links, texture, role='diffuse'):
+    # Diffuse and emission may intentionally reference the same source image.
+    for existing in nodes:
+        if existing.type == 'TEX_IMAGE' and existing.get('mcenv_texture') == texture:
+            return existing
     image = load_image(owner, texture)
     if not image:
         return None
     node = nodes.new('ShaderNodeTexImage')
-    node.name = 'MCenv Texture · ' + texture
+    node.name = node.label = 'Diffuse Texture' if role == 'diffuse' else 'Emission Texture'
+    node['MCPREP_diffuse'] = role == 'diffuse'
     node['mcenv_texture'] = texture
     node.image, node.interpolation = image, 'Closest'
     node.extension = 'REPEAT'
@@ -70,22 +77,24 @@ def texture_node(owner, nodes, links, texture):
 def tinted_output(owner, nodes, links, output, state, tint):
     if not tint:
         return output
-    color = nodes.new('ShaderNodeRGB')
-    color.label = 'MCenv biome tint'
+    # Like MCprep, already-colored resource-pack images are not tinted twice.
+    if not is_grayscale(output.node.image):
+        return output
     kind = tint_kind(state, tint)
+    mix = color_mix(nodes)
+    mix.label = 'MCenv biome / MCprep Add Color'
+    mix['MCPREP_saturate'] = True
+    _, a, b, result = mix_sockets(mix)
+    b.default_value = tuple(getattr(owner.scene.mcenv_world, 'tint_' + kind)) + (1,)
     for channel in range(3):
-        driver = color.outputs[0].driver_add('default_value', channel).driver
+        driver = b.driver_add('default_value', channel).driver
         var = driver.variables.new()
         var.name, var.type = 'tint', 'SINGLE_PROP'
         var.targets[0].id_type, var.targets[0].id = 'SCENE', owner.scene
         var.targets[0].data_path = 'mcenv_world.tint_' + kind + '[%d]' % channel
         driver.expression = 'tint'
-    mix = nodes.new('ShaderNodeMixRGB')
-    mix.blend_type = 'MULTIPLY'
-    mix.inputs[0].default_value = 1
-    links.new(output, mix.inputs[1])
-    links.new(color.outputs[0], mix.inputs[2])
-    return mix.outputs[0]
+    links.new(output, a)
+    return result
 
 
 def layout_material_nodes(mat):
@@ -99,7 +108,7 @@ def layout_material_nodes(mat):
     links = list(mat.node_tree.links)
     if len(nodes) <= 7 and all(n.type not in ('VECT_MATH', 'NEW_GEOMETRY') for n in nodes):
         placements = {'TEX_IMAGE': (-1000,240,240), 'RGB': (-1000,-180,230),
-                      'MIX_RGB': (-660,180,190), 'MATH': (-660,-170,190),
+                      'MIX_RGB': (-660,180,190), 'MIX': (-660,400,200), 'MATH': (-660,-170,190),
                       'GROUP': (-320,240,210),
                       'BSDF_PRINCIPLED': (0,240,240), 'OUTPUT_MATERIAL': (360,240,190)}
         if len({n.type for n in nodes}) == len(nodes):
@@ -135,6 +144,8 @@ def prepare_material(owner, mat, texture, state, tint):
     mat['mcenv_block'], mat['mcenv_texture'] = state[0], texture
     mat['mcenv_native'], mat['mcenv_tint'] = True, bool(tint)
     mat['mcenv_state'] = json.dumps(dict(state[1]), sort_keys=True)
+    mat['mcenv_shader_version'] = 129
+    mat['mcenv_shader_scene'] = owner.scene
     nodes, links = mat.node_tree.nodes, mat.node_tree.links
     if mat.node_tree.animation_data:
         mat.node_tree.animation_data_clear()
@@ -142,7 +153,7 @@ def prepare_material(owner, mat, texture, state, tint):
     out = nodes.new('ShaderNodeOutputMaterial')
     shader = nodes.new('ShaderNodeBsdfPrincipled')
     links.new(shader.outputs['BSDF'], out.inputs['Surface'])
-    shader.inputs['Roughness'].default_value = 1
+    principled_defaults(shader, state[0])
     shader.inputs['Base Color'].default_value = (.7, .08, .7, 1)
     mat.diffuse_color = (.7, .08, .7, 1)
     mat.use_backface_culling = True
@@ -160,31 +171,32 @@ def prepare_material(owner, mat, texture, state, tint):
             color, alpha = layer, tex.outputs['Alpha']
         else:
             # The opaque dirt face remains visible through the grass overlay.
-            mix = nodes.new('ShaderNodeMixRGB')
-            mix.label = 'Grass overlay over dirt (no coplanar surfaces)'
-            links.new(tex.outputs['Alpha'], mix.inputs[0])
-            links.new(color, mix.inputs[1])
-            links.new(layer, mix.inputs[2])
-            color = mix.outputs[0]
-            # alpha-over: a + b*(1-a), not the overlay's alpha alone.
-            inv = nodes.new('ShaderNodeMath'); inv.operation = 'SUBTRACT'
-            inv.inputs[0].default_value = 1
-            links.new(tex.outputs['Alpha'], inv.inputs[1])
-            mul = nodes.new('ShaderNodeMath'); mul.operation = 'MULTIPLY_ADD'
-            links.new(alpha, mul.inputs[0]); links.new(inv.outputs[0], mul.inputs[1])
-            links.new(tex.outputs['Alpha'], mul.inputs[2]); alpha = mul.outputs[0]
+            mix = color_mix(nodes, 'Grass overlay over dirt', blend='MIX')
+            factor, a, b, result = mix_sockets(mix)
+            links.new(tex.outputs['Alpha'], factor)
+            links.new(color, a)
+            links.new(layer, b)
+            color = result
+            # mix(base_alpha, 1, overlay_alpha) = a + b*(1-a).
+            # One float mix replaces two Math nodes without changing coverage.
+            coverage = nodes.new('ShaderNodeMix')
+            coverage.name = coverage.label = 'Layer coverage'
+            coverage.data_type = 'FLOAT'
+            coverage.inputs[3].default_value = 1
+            links.new(tex.outputs['Alpha'], coverage.inputs[0])
+            links.new(alpha, coverage.inputs[2])
+            alpha = coverage.outputs[0]
     for source, strength in spec.get('emission', []):
-        tex = texture_node(owner, nodes, links, source)
+        tex = texture_node(owner, nodes, links, source, role='emission')
         if tex is None:
             continue
         # Alpha-mask the light, not the entire plant: transparent/black areas
         # of a firefly glow map must never overwrite its diffuse foliage.
-        glow = nodes.new('ShaderNodeMixRGB'); glow.blend_type = 'MULTIPLY'
-        glow.label = 'Emission texture × alpha mask'
-        glow.inputs[0].default_value = 1
-        links.new(tex.outputs['Color'], glow.inputs[1])
-        links.new(tex.outputs['Alpha'], glow.inputs[2])
-        links.new(glow.outputs[0], shader.inputs['Emission Color'])
+        glow = color_mix(nodes, 'Emission texture x alpha mask')
+        _, a, b, result = mix_sockets(glow)
+        links.new(tex.outputs['Color'], a)
+        links.new(tex.outputs['Alpha'], b)
+        links.new(result, shader.inputs['Emission Color'])
         shader.inputs['Emission Strength'].default_value = float(strength)
         if alpha is not None:
             union = nodes.new('ShaderNodeMath'); union.operation = 'MAXIMUM'
@@ -193,27 +205,24 @@ def prepare_material(owner, mat, texture, state, tint):
             alpha = union.outputs[0]
     if color is not None:
         links.new(color, shader.inputs['Base Color'])
-        # Java cutout materials are binary: avoid dark fringes and stochastic
-        # self-shadow noise. Glass/water retain fractional pack alpha.
-        name = state[0].split(':')[-1]
-        if not any(token in name for token in ('water', 'glass', 'ice', 'slime', 'honey')):
-            clip = nodes.new('ShaderNodeMath'); clip.operation = 'GREATER_THAN'
-            clip.inputs[1].default_value = .5
-            links.new(alpha, clip.inputs[0]); alpha = clip.outputs[0]
+        # MCprep Simple: pass texture alpha through unchanged, including
+        # antialiased resource-pack edges. No redundant cutout Math node.
+        if not spec.get('emission') and (category(state[0], 'emit') or
+                any(category(source, 'emit') for source, _ in spec['layers'])):
+            links.new(color, shader.inputs['Emission Color'])
+            shader.inputs['Emission Strength'].default_value = 1.0
         if spec.get('cull_backfaces'):
             # Eevee's material culling is not a Cycles shader operation. The
             # explicit reverse face of crossed models must be transparent in
             # both engines, otherwise coplanar reverse faces self-darken.
             geom = nodes.new('ShaderNodeNewGeometry')
-            front = nodes.new('ShaderNodeMath'); front.operation = 'SUBTRACT'
-            front.inputs[0].default_value = 1
-            links.new(geom.outputs['Backfacing'], front.inputs[1])
-            gate = nodes.new('ShaderNodeMath'); gate.operation = 'MULTIPLY'
-            links.new(alpha, gate.inputs[0]); links.new(front.outputs[0], gate.inputs[1])
+            gate = nodes.new('ShaderNodeMath'); gate.operation = 'SUBTRACT'
+            gate.use_clamp = True
+            links.new(alpha, gate.inputs[0])
+            links.new(geom.outputs['Backfacing'], gate.inputs[1])
             alpha = gate.outputs[0]
         links.new(alpha, shader.inputs['Alpha'])
     from .appearance import finish
-    name = state[0].split(':')[-1]
-    finish(owner.scene, mat, reflective=any(x in name for x in ('water','glass','ice','iron','gold','copper')))
+    finish(owner.scene, mat, native=True)
     layout_material_nodes(mat)
     return mat

@@ -250,7 +250,7 @@ def appearance_update(self, context):
 class MCENV_Settings(bpy.types.PropertyGroup):
     appearance_bindings: CollectionProperty(type=MCENV_MaterialBinding)
     appearance_group: PointerProperty(type=bpy.types.NodeTree)
-    material_saturation: FloatProperty(name='Texture saturation', description='Scene-local color finish for prepared materials; 1 is neutral, 1.12 is gently vivid. Does not change exposure or biome RGB values', default=1.12, min=0, max=2, update=appearance_update)
+    material_saturation: FloatProperty(name='Texture saturation', description='Optional scene-local saturation; 1 is the neutral MCprep Simple reference. Does not change exposure or biome RGB values', default=1.0, min=0, max=2, update=appearance_update)
     animation_objects: CollectionProperty(type=MCENV_AnimationObject)
     animation_candidate: PointerProperty(name='Object', type=bpy.types.Object, description='Choose a mesh in this scene and press Add, or use Add Selected')
     animate: BoolProperty(name='Animate', description='Enable day-cycle, opted-in texture and listed-object animation', default=True, update=update)

@@ -5,6 +5,7 @@ Only the untextured specular lobe is disabled, not the color-managed texture.
 No exposure, view transform, image pixels, alpha or normal links are changed.
 """
 import bpy
+from .shaders import principled_defaults, category
 
 
 def style_group(scene):
@@ -22,7 +23,9 @@ def style_group(scene):
         group.links.new(inp.outputs['Color'], hsv.inputs['Color'])
         group.links.new(hsv.outputs['Color'], out.inputs['Color'])
         p.appearance_group = group
-    group.nodes['Saturation'].inputs['Saturation'].default_value = p.material_saturation
+    socket = group.nodes['Saturation'].inputs['Saturation']
+    if abs(socket.default_value - p.material_saturation) > 1e-6:
+        socket.default_value = p.material_saturation
     return group
 
 
@@ -31,6 +34,16 @@ def update(self, context):
     if context is not None and engine._RENDERING:
         engine._PENDING.add(self.id_data.as_pointer())
         return
+    # Prepared materials have no optional finish node at neutral saturation.
+    # Only a changed control value triggers this scan, never every frame.
+    value = float(self.material_saturation)
+    previous = self.get('mcenv_saturation_applied', 1.0)
+    if abs(previous - value) > 1e-6:
+        if (abs(previous - 1.0) < 1e-6) != (abs(value - 1.0) < 1e-6):
+            for mat in bpy.data.materials:
+                if mat.use_nodes and mat.get('mcenv_shader_scene') == self.id_data:
+                    finish(self.id_data, mat, native=bool(mat.get('mcenv_native')), saturation_only=True)
+        self['mcenv_saturation_applied'] = value
     group = self.appearance_group
     if group and group.nodes.get('Saturation'):
         socket = group.nodes['Saturation'].inputs['Saturation']
@@ -38,23 +51,45 @@ def update(self, context):
             socket.default_value = self.material_saturation
 
 
-def finish(scene, material, reflective=False):
+def finish(scene, material, reflective=False, native=False, saturation_only=False):
     tree = material.node_tree
-    group = style_group(scene)
+    neutral = abs(scene.mc_env.material_saturation - 1.0) < 1e-6
+    material['mcenv_shader_scene'] = scene
+    group = None if neutral else style_group(scene)
     for shader in list(tree.nodes):
         if shader.type != 'BSDF_PRINCIPLED':
             continue
-        # PBR maps and intentionally reflective water/glass are preserved.
-        rough = shader.inputs['Roughness']
-        if not rough.is_linked and not reflective:
-            rough.default_value = .7
-        spec = shader.inputs.get('Specular IOR Level') or shader.inputs.get('Specular')
-        if spec is not None and not spec.is_linked and not reflective:
-            spec.default_value = 0
+        # Native defaults were already applied by the shared builder.
+        if not native and not reflective and not saturation_only:
+            principled_defaults(shader, material.get('mcenv_block', material.name), preserve=True)
         socket = shader.inputs['Base Color']
-        if socket.is_linked and socket.links[0].from_node.get('mcenv_color_finish'):
+        # Color finishing belongs before the owned border wrapper: do not
+        # saturate its line color or stack a second finish around it.
+        seen = set()
+        while socket.is_linked:
+            wrapper = socket.links[0].from_node
+            if not wrapper.get('mcenv_wire') or wrapper.as_pointer() in seen:
+                break
+            seen.add(wrapper.as_pointer())
+            socket = wrapper.inputs['Color']
+        existing = socket.links[0].from_node if socket.is_linked else None
+        if existing and existing.get('mcenv_color_finish'):
+            if neutral:
+                inp = existing.inputs['Color']
+                if inp.is_linked:
+                    tree.links.new(inp.links[0].from_socket, socket)
+                else:
+                    value = inp.default_value[:]
+                    tree.links.remove(socket.links[0])
+                    socket.default_value = value
+                tree.nodes.remove(existing)
+            else:
+                existing.mute = neutral
+            continue
+        if neutral:
             continue
         node = tree.nodes.new('ShaderNodeGroup')
+        node.mute = neutral
         node.node_tree = group
         node.name = 'MCenv Color Finish'
         node.label = 'MCenv saturation (1 = neutral)'
@@ -81,7 +116,7 @@ class MCENV_OT_finish_materials(bpy.types.Operator):
         from .engine import owner
         token = owner(scene)
         records = {(r.object.as_pointer(), r.slot_index): i for i, r in enumerate(p.appearance_bindings) if r.object}
-        cache, count = {}, 0
+        cache, count, prepared = {}, 0, set()
         for obj in list(context.selected_objects):
             if (obj.type != 'MESH' or obj.library or obj.override_library or obj.data.library
                     or obj.get('mcenv_owner') or len(obj.users_scene) > 1):
@@ -110,9 +145,11 @@ class MCENV_OT_finish_materials(bpy.types.Operator):
                     record.original, record.original_link = original, slot.link
                     slot.link, slot.material = 'OBJECT', copy
                     record.bound = copy
-                name = str(original.get('mcenv_block', original.name)).lower()
-                reflective = any(x in name for x in ('water', 'glass', 'ice', 'metal', 'gold', 'iron', 'copper'))
-                finish(scene, copy, reflective)
+                if copy.as_pointer() not in prepared:
+                    name = str(original.get('mcenv_block', original.name))
+                    reflective = category(name, 'reflective') or category(name, 'metallic')
+                    finish(scene, copy, reflective, native=bool(copy.get('mcenv_native')))
+                    prepared.add(copy.as_pointer())
                 count += 1
         self.report({'INFO'}, f'Improved {count} slots; unsupported or shared-scene objects skipped')
         return {'FINISHED'} if count else {'CANCELLED'}

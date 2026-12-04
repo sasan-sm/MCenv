@@ -12,6 +12,7 @@ import sys
 import bpy
 from .properties import linear
 from .assets import block_image
+from .shaders import mix_sockets, color_mix
 
 LEAVES = ('dark_oak', 'mangrove', 'spruce', 'birch', 'jungle', 'acacia', 'oak')
 GRASS = {'grass', 'short_grass', 'tall_grass', 'tall_grass_top',
@@ -108,14 +109,6 @@ def classify(material):
     return next(iter(image_kinds), kind)
 
 
-def mix_sockets(n):
-    if n.bl_idname == 'ShaderNodeMixRGB':
-        return n.inputs[0], n.inputs[1], n.inputs[2], n.outputs[0]
-    if n.bl_idname == 'ShaderNodeMix' and n.data_type == 'RGBA':
-        return n.inputs[0], n.inputs[6], n.inputs[7], n.outputs[2]
-    return None
-
-
 def surface_color(n):
     if n.type == 'BSDF_PRINCIPLED': return n.inputs.get('Base Color')
     if n.type in {'BSDF_DIFFUSE', 'BSDF_GLASS', 'BSDF_REFRACTION',
@@ -177,7 +170,9 @@ def refresh(material, settings):
                 n.image = image
         sockets = mix_sockets(n) if n.get('mcenv_tint') else None
         if sockets:
-            sockets[2].default_value = tint_value(settings, n)
+            value = tint_value(settings, n)
+            if any(abs(sockets[2].default_value[i] - value[i]) > 1e-6 for i in range(4)):
+                sockets[2].default_value = value
 
 
 def prepare_side(material, settings):
@@ -245,16 +240,14 @@ def prepare_side(material, settings):
         tree.links.new(source.inputs['Vector'].links[0].from_socket, overlay.inputs['Vector'])
     else:
         overlay.inputs['Vector'].default_value = source.inputs['Vector'].default_value[:]
-    tint = tree.nodes.new('ShaderNodeMixRGB')
-    tint.name = 'MCenv Side Biome Tint'
+    tint = color_mix(tree.nodes, 'MCenv Side Biome Tint')
+    _, tint_a, tint_b, tint_out = mix_sockets(tint)
     tint.label = 'MCenv grass tint (overlay only)'
     tint.blend_type = 'MULTIPLY'
-    tint.inputs[0].default_value = 1
-    tint.use_clamp = False
     tint['mcenv_tint'] = 'GRASS'
     tint['mcenv_baseline'] = (1., 1., 1.)
     tint.location = (source.location.x + 250, source.location.y - 320)
-    tree.links.new(overlay.outputs['Color'], tint.inputs[1])
+    tree.links.new(overlay.outputs['Color'], tint_a)
     composite = tree.nodes.new('ShaderNodeMixRGB')
     composite.name = 'MCenv Side Alpha Composite'
     composite.label = 'MCenv tinted grass over original dirt'
@@ -262,7 +255,7 @@ def prepare_side(material, settings):
     composite.location = (source.location.x + 480, source.location.y)
     tree.links.new(overlay.outputs['Alpha'], composite.inputs[0])
     tree.links.new(source.outputs['Color'], composite.inputs[1])
-    tree.links.new(tint.outputs[0], composite.inputs[2])
+    tree.links.new(tint_out, composite.inputs[2])
     for destination in destinations:
         tree.links.new(composite.outputs[0], destination)
     material['mcenv_side_version'] = 2
@@ -317,18 +310,17 @@ def prepare(material, settings, kind):
     if mode == 'GRAYSCALE': baseline = (1., 1., 1.)
     for socket in targets:
         source = socket.links[0].from_socket if socket.is_linked else None
-        n = tree.nodes.new('ShaderNodeMixRGB')
-        n.name = 'MCenv Biome tint'; n.label = 'MCenv '+kind.replace('_', ' ').title()
-        n.blend_type = 'MULTIPLY'; n.inputs[0].default_value = 1
-        n.use_clamp = False
+        n = color_mix(tree.nodes, 'MCenv Biome tint')
+        n.label = 'MCenv '+kind.replace('_', ' ').title()
+        _, a, b, result = mix_sockets(n)
         n['mcenv_tint'] = kind
         n['mcenv_baseline'] = baseline
         n.location = (socket.node.location.x-230, socket.node.location.y+150)
         if source:
-            tree.links.new(source, n.inputs[1])
+            tree.links.new(source, a)
         else:
-            n.inputs[1].default_value = socket.default_value[:]
-        tree.links.new(n.outputs[0], socket)
+            a.default_value = socket.default_value[:]
+        tree.links.new(result, socket)
     refresh(material, settings)
     return True
 
