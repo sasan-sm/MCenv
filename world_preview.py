@@ -4,7 +4,7 @@
 All save access is read-only. Preview meshes live in a separate scene and are
 never linked into the user's scene. Final import reuses world_import unchanged.
 """
-from math import radians, floor
+from math import radians
 from pathlib import Path
 import time
 import traceback

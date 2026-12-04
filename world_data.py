@@ -6,7 +6,6 @@ an LRU cache; a huge save does not imply a huge allocation.
 """
 from collections import OrderedDict
 from pathlib import Path
-import gzip
 import os
 import struct
 import sys

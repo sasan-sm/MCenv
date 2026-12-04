@@ -14,8 +14,8 @@ from bpy.props import (StringProperty, IntProperty, BoolProperty, EnumProperty,
                        CollectionProperty, PointerProperty, FloatVectorProperty)
 from bpy_extras.io_utils import ImportHelper
 
-from .world_data import WorldReader, WorldError, minecraft_home, list_worlds, AIR_NAMES, AIR
-from .world_models import Resources, DIRECTIONS, blender_position, material_key, tint_kind, block_group_key
+from .world_data import WorldReader, WorldError, minecraft_home, list_worlds, AIR
+from .world_models import Resources, DIRECTIONS, blender_position, material_key, block_group_key
 
 _ACTIVE = None
 
