@@ -663,6 +663,15 @@ def sync(scene, render_frame=False):
     update_appearance(scene.mc_env, None)
     update_wireframes(scene.mcenv_wireframe, None)
     sync_native_tints(scene)
+    # Refresh only recorded biome bindings, including with environment disabled.
+    from .biome_materials import refresh
+    refreshed = set()
+    for record in scene.mc_env.material_bindings:
+        mat = record.bound
+        if (mat and mat.as_pointer() not in refreshed and
+                mat.get('mcenv_biome_owner') == scene.mc_env.owner_id):
+            refreshed.add(mat.as_pointer())
+            refresh(mat, scene.mc_env)
     if not scene.mc_env.enabled: return
     ptr=scene.as_pointer()
     if ptr in _BUSY: return
@@ -728,7 +737,6 @@ def sync(scene, render_frame=False):
 
 def update_bound(scene, seconds):
     p=scene.mc_env
-    from .biome_materials import refresh
     seen_materials=set()
     listed={item.object.as_pointer():item for item in p.animation_objects if item.object}
     for obj in scene.objects:
@@ -751,14 +759,19 @@ def update_bound(scene, seconds):
             if m.as_pointer() in seen_materials: continue
             seen_materials.add(m.as_pointer())
             # Never update another scene's bound copy when objects are shared.
-            if m.get('mcenv_biome_owner') not in (None,p.owner_id): continue
-            refresh(m,p)
+            bound = m.get('mcenv_biome_owner')
+            if bound not in (None,p.owner_id): continue
+            # Ordinary/native materials have no CPU animation work. Never
+            # walk their nodes (or rewrite tint sockets) on every frame.
+            if not m.get('mcenv_has_atlas'): continue
             t=m.node_tree
             for n in t.nodes:
                 if n.get('mcenv_atlas'):
                     rows=n['mcenv_atlas']
                     frame=int(seconds*p.texture_fps)%rows if p.animate and p.texture_animate else 0
-                    n.inputs[1].default_value=(0,(rows-1-frame)/rows,0)
+                    value=(0,(rows-1-frame)/rows,0)
+                    if tuple(n.inputs[1].default_value) != value:
+                        n.inputs[1].default_value=value
 
 
 def build_wind(obj):
@@ -961,8 +974,8 @@ def frame_update(scene, *args):
 def render_begin(scene, *args):
     ptr=scene.as_pointer()
     if ptr in _RENDERING: return
-    if not scene.mc_env.enabled: return
-    sync(scene)  # Build/migrate data before the render acquires it.
+    if not hasattr(scene, 'mc_env'): return
+    sync(scene)  # Protect shader controls even without an environment.
     _RENDERING[ptr]=bool(scene.render.use_lock_interface)
     scene.render.use_lock_interface=True
 
@@ -984,9 +997,18 @@ def render_end(scene, *args):
         bpy.app.timers.register(flush_pending,first_interval=.1)
 
 
+def migrate_atlas_tags():
+    """One-time compatibility with opted-in texture strips from older blends."""
+    for mat in bpy.data.materials:
+        if mat.use_nodes and not mat.get('mcenv_has_atlas'):
+            if any(n.get('mcenv_atlas') for n in mat.node_tree.nodes):
+                mat['mcenv_has_atlas'] = True
+
+
 @persistent
 def load_update(*args):
     _RENDERING.clear(); _PENDING.clear(); _BUSY.clear()
+    migrate_atlas_tags()
     for scene in bpy.data.scenes: sync(scene)
 
 
@@ -999,6 +1021,7 @@ def handler_pairs():
 
 
 def register():
+    migrate_atlas_tags()
     for items,func in handler_pairs():
         if func not in items: items.append(func)
 
