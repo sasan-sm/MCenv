@@ -225,6 +225,7 @@ class MCENV_OT_atlas(bpy.types.Operator):
                 candidates=[n for n in old.node_tree.nodes if n.type=='TEX_IMAGE' and n.image and n.image.size[0]>0 and n.image.size[1]>n.image.size[0] and n.image.size[1]%n.image.size[0]==0 and not (n.inputs[0].links and n.inputs[0].links[0].from_node.get('mcenv_atlas'))]
                 if not candidates: continue
                 names=[n.name for n in candidates]; m=old.copy(); slot.link='OBJECT'; slot.material=m; t=m.node_tree
+                m['mcenv_has_atlas'] = True
                 for name in names:
                     tex=t.nodes[name]; rows=tex.image.size[1]//tex.image.size[0]
                     mul=engine.node(t,'ShaderNodeVectorMath','MCenv Atlas scale',operation='MULTIPLY'); mul.inputs[1].default_value=(1,1/rows,1)
