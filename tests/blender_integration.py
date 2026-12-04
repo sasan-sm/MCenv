@@ -311,8 +311,12 @@ with tempfile.TemporaryDirectory(prefix='mcenv_test_') as temp:
     p.biome='PLAINS'
     check(all(abs(s.tint_grass[i]-addon.engine.biome_color(p,'GRASS')[i])<1e-6 for i in range(3)),
           'Native biome multiplier follows environment palette')
-    check(all(abs(mat.node_tree.nodes.get('Principled BSDF').inputs['Roughness'].default_value-1)<1e-6
-              for mat in native.objects[0].data.materials),'Native principled roughness is 1')
+    check(all(abs(mat.node_tree.nodes.get('Principled BSDF').inputs['Roughness'].default_value-.7)<1e-6
+              for mat in native.objects[0].data.materials),'Native matte roughness matches MCprep 0.7')
+    check(all(mat.node_tree.nodes.get('Principled BSDF').inputs['Specular IOR Level'].default_value==0
+              for mat in native.objects[0].data.materials),'Native block shading avoids a washed-out white specular lobe')
+    check(all(any(n.get('mcenv_color_finish') for n in mat.node_tree.nodes)
+              for mat in native.objects[0].data.materials),'Native imports share the scene color finish')
     # Handler phase must not introduce one-frame lag for keyframed settings
     # or the active camera (pre-evaluation handlers see the previous pose).
     for frame,strength,x in ((1,.5,2),(2,3,7)):
