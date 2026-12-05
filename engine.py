@@ -663,6 +663,9 @@ def sync(scene, render_frame=False):
     update_appearance(scene.mc_env, None)
     update_wireframes(scene.mcenv_wireframe, None)
     sync_native_tints(scene)
+    # Atlas clocks also work before Create Environment; cached groups only.
+    from .texture_animation import update as update_textures
+    update_textures(scene)
     # Refresh only recorded biome bindings, including with environment disabled.
     from .biome_materials import refresh
     refreshed = set()
@@ -1008,6 +1011,8 @@ def migrate_atlas_tags():
 @persistent
 def load_update(*args):
     _RENDERING.clear(); _PENDING.clear(); _BUSY.clear()
+    from .texture_animation import rebuild_registry
+    rebuild_registry()
     migrate_atlas_tags()
     for scene in bpy.data.scenes: sync(scene)
 
@@ -1035,4 +1040,5 @@ def unregister():
     for items,func in handler_pairs():
         if func in items: items.remove(func)
     if bpy.app.timers.is_registered(flush_pending): bpy.app.timers.unregister(flush_pending)
+    if bpy.app.timers.is_registered(migrate_atlas_tags): bpy.app.timers.unregister(migrate_atlas_tags)
     _BUSY.clear(); _ERRORS.clear(); _RENDERING.clear(); _PENDING.clear()
