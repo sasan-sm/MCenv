@@ -211,33 +211,36 @@ class MCENV_OT_custom_biome(bpy.types.Operator):
 
 class MCENV_OT_atlas(bpy.types.Operator):
     bl_idname='mcenv.bind_atlas'
-    bl_label='Animate Selected Texture Strips'
-    bl_description='Treat tall images as vertical stacks of square frames; duplicates materials before editing. Use only on animated textures'
+    bl_label='Animate Selected Textures'
+    bl_description='Read Java .mcmeta timing on selected-object copies. Native imports are animated automatically; existing image sequences are preserved'
     bl_options={'REGISTER','UNDO'}
+    force_strips: BoolProperty(name='Force vertical strips without metadata', default=False)
 
     def execute(self,context):
-        count=0
-        for obj in context.selected_objects:
-            if obj.type!='MESH' or obj.get('mcenv_owner'): continue
-            for slot in obj.material_slots:
-                old=slot.material
-                if not old or not old.use_nodes: continue
-                candidates=[n for n in old.node_tree.nodes if n.type=='TEX_IMAGE' and n.image and n.image.size[0]>0 and n.image.size[1]>n.image.size[0] and n.image.size[1]%n.image.size[0]==0 and not (n.inputs[0].links and n.inputs[0].links[0].from_node.get('mcenv_atlas'))]
-                if not candidates: continue
-                names=[n.name for n in candidates]; m=old.copy(); slot.link='OBJECT'; slot.material=m; t=m.node_tree
-                m['mcenv_has_atlas'] = True
-                for name in names:
-                    tex=t.nodes[name]; rows=tex.image.size[1]//tex.image.size[0]
-                    mul=engine.node(t,'ShaderNodeVectorMath','MCenv Atlas scale',operation='MULTIPLY'); mul.inputs[1].default_value=(1,1/rows,1)
-                    if tex.inputs[0].links: t.links.new(tex.inputs[0].links[0].from_socket,mul.inputs[0])
-                    else:
-                        uv=engine.node(t,'ShaderNodeTexCoord','MCenv UV'); t.links.new(uv.outputs['UV'],mul.inputs[0])
-                    add=engine.node(t,'ShaderNodeVectorMath','MCenv Atlas frame',operation='ADD'); add['mcenv_atlas']=rows
-                    t.links.new(mul.outputs[0],add.inputs[0]); t.links.new(add.outputs[0],tex.inputs[0]); tex.interpolation='Closest'; count+=1
+        if engine._RENDERING or bpy.app.is_job_running('RENDER'): return {'CANCELLED'}
+        from .material_tools import editable_materials
+        from .texture_animation import bind_material
+        from .texture_animation import node_metadata
+        count, errors = 0, []
+        def supports_animation(mat):
+            try:
+                return any(node_metadata(n, self.force_strips) is not None
+                           for n in mat.node_tree.nodes if n.type == 'TEX_IMAGE')
+            except (ValueError, TypeError, OSError) as exc:
+                errors.append(mat.name + ': ' + str(exc))
+                return False
+        for mat in editable_materials(context, supports_animation):
+            try:
+                count += bind_material(context.scene, mat, self.force_strips)
+            except (ValueError, TypeError, OSError) as exc:
+                errors.append(mat.name + ': ' + str(exc))
         engine.sync(context.scene)
-        if count==0:
-            self.report({'WARNING'},'No unbound vertical-strip images found on selected meshes'); return {'CANCELLED'}
-        self.report({'INFO'},f'Animated {count} texture strips')
+        if errors:
+            self.report({'WARNING'}, '; '.join(errors)[:700])
+        if count == 0:
+            self.report({'WARNING'}, 'No new .mcmeta animations found. Native textures may already be animated; legacy image sequences are kept.')
+            return {'CANCELLED'}
+        self.report({'INFO'}, f'Animated {count} textures with Minecraft timing')
         return {'FINISHED'}
 
 

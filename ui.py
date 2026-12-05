@@ -80,7 +80,10 @@ def animate_section(layout,scene):
         if key=='texture_animate':
             sub=col.column(align=True); sub.enabled=p.texture_animate
             sub.prop(p,'texture_fps')
-            sub.operator('mcenv.bind_atlas',text='Add Selected Texture Strips',icon='TEXTURE')
+            sub.operator('mcenv.bind_atlas',text='Detect Selected .mcmeta',icon='TEXTURE')
+            op = sub.operator('mcenv.bind_atlas',text='Force Selected Vertical Strips')
+            op.force_strips = True
+            sub.label(text='Native imports animate automatically.')
     col.separator(); col.label(text='Objects',icon='OUTLINER_OB_MESH')
     col.prop_search(p,'animation_candidate',scene,'objects',text='Object')
     row=col.row(align=True)
@@ -117,6 +120,9 @@ class MCENV_PT_environment(bpy.types.Panel):
         if not p.enabled:
             layout.label(text='Minecraft-inspired environment')
             layout.operator('mcenv.create',icon='WORLD')
+            from .material_tools import draw as draw_material_tools
+            draw_material_tools(layout, context)
+            animate_section(layout, context.scene)
             return
         err=engine._ERRORS.get(context.scene.as_pointer())
         if err:
@@ -156,12 +162,8 @@ class MCENV_PT_environment(bpy.types.Panel):
         section(layout,p,'wind','Wind','wind')
         section(layout,p,'tools','Blender tools')
         if p.fold_tools:
-            box=layout.box(); box.label(text='Texture Shaders',icon='MATERIAL')
-            box.prop(p,'material_saturation')
-            box.operator('mcenv.finish_materials',icon='SHADING_RENDERED')
-            box.operator('mcenv.restore_finish',icon='LOOP_BACK')
-            box.label(text='Native imports use this finish automatically.')
-            box.label(text='Neutral saturation: 1.00; vivid default: 1.12.')
+            from .material_tools import draw as draw_material_tools
+            draw_material_tools(layout, context)
             from .wireframes import draw as draw_wireframes
             draw_wireframes(layout,context.scene)
             layout.operator('mcenv.bind_wind',icon='MOD_WAVE'); layout.operator('mcenv.remove_wind')
