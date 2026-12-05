@@ -248,13 +248,14 @@ def appearance_update(self, context):
 
 
 class MCENV_Settings(bpy.types.PropertyGroup):
+    shader_profile: EnumProperty(name='Shader model', description='Used by Build Reference Shaders and native Apply Materials; existing graphs are not changed until applied', items=[('SIMPLE', 'MCprep Simple', 'Matte Principled with texture alpha, tint and emission'), ('SPECULAR', 'MCprep Specular PBR', 'Normal map, inverted specular roughness and specular level'), ('SEUS', 'MCprep SEUS PBR', 'Red smoothness, green metallic, blue emission; not labPBR'), ('SPECIAL', 'MCprep Water / Glass', 'Reference Glass/Transparent water and Glass/Diffuse glass; Specular for other blocks')], default='SIMPLE')
     appearance_bindings: CollectionProperty(type=MCENV_MaterialBinding)
     appearance_group: PointerProperty(type=bpy.types.NodeTree)
     material_saturation: FloatProperty(name='Texture saturation', description='Optional scene-local saturation; 1 is the neutral MCprep Simple reference. Does not change exposure or biome RGB values', default=1.0, min=0, max=2, update=appearance_update)
     animation_objects: CollectionProperty(type=MCENV_AnimationObject)
     animation_candidate: PointerProperty(name='Object', type=bpy.types.Object, description='Choose a mesh in this scene and press Add, or use Add Selected')
     animate: BoolProperty(name='Animate', description='Enable day-cycle, opted-in texture and listed-object animation', default=True, update=update)
-    texture_animate: BoolProperty(name='Texture animate', description='Play opted-in vertical texture strips; add strips with the button below', default=True, update=update)
+    texture_animate: BoolProperty(name='Texture animate', description='Play Java .mcmeta texture animations, independent of the sky; disabled shows the first declared frame', default=True, update=update)
     fold_animate: BoolProperty(default=False, options={'SKIP_SAVE'})
     material_bindings: CollectionProperty(type=MCENV_MaterialBinding)
     biome_scope: EnumProperty(name='Apply to', items=[('SCENE','Entire imported scene','All editable meshes in this scene'),('SELECTED','Selected objects','Only selected editable meshes')], default='SCENE')
@@ -344,7 +345,7 @@ class MCENV_Settings(bpy.types.PropertyGroup):
     wind_direction: FloatProperty(name='Direction', default=45, update=update)
     wind_directional_speed: FloatProperty(name='Directional speed', default=.2, min=0, soft_max=5, update=update)
     wind_directional_strength: FloatProperty(name='Directional strength', default=.5, min=0, soft_max=3, update=update)
-    texture_fps: FloatProperty(name='Texture animation speed', description='FPS for opted-in vertical-strip image textures; does not change scene FPS', default=20, min=0, soft_max=60, update=update)
+    texture_fps: FloatProperty(name='Texture animation speed', description='Minecraft ticks per second (20 = original speed); respects .mcmeta frame times and scene FPS', default=20, min=0, soft_max=60, update=update)
     preview_day_cycle: BoolProperty(name='Animate day cycle', default=False, update=update)
     cycle_frames: IntProperty(name='Frames per day', default=2400, min=24, update=update)
     fold_sun: BoolProperty(default=False, options={'SKIP_SAVE'})

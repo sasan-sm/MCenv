@@ -498,8 +498,11 @@ def apply_world_materials(context, pack=None):
     if not chosen:
         raise WorldError('Choose the matching client JAR or a resource pack first.')
     objects = list(context.selected_objects if s.material_scope == 'SELECTED' else context.scene.objects)
-    objects = [o for o in objects if o.type == 'MESH' and not o.library and not o.data.library
-               and any(m and m.get('mcenv_native') for m in o.data.materials)]
+    objects = [o for o in objects if o.type == 'MESH' and not o.library and not o.override_library
+               and not o.data.library and len(o.users_scene) <= 1
+               and any(slot.material and slot.material.get('mcenv_native') for slot in o.material_slots)]
+    if any(r.object in objects for r in context.scene.mcenv_wireframe.objects if r.object):
+        raise WorldError('Remove wireframes from this scope before rebuilding materials, then add them again.')
     if not objects:
         raise WorldError('No native MCenv world meshes in this scope. Import a world first.')
     resources = Resources(chosen, base if chosen != base else '')
@@ -508,7 +511,8 @@ def apply_world_materials(context, pack=None):
     replacements, skipped = {}, []
     try:
         sync_native_tints(context.scene)
-        materials = {m for o in objects for m in o.data.materials if m and m.get('mcenv_native')}
+        materials = {slot.material for o in objects for slot in o.material_slots
+                     if slot.material and slot.material.get('mcenv_native')}
         for old in materials:
             texture = old.get('mcenv_texture', '')
             tint = bool(old.get('mcenv_tint', ' tinted' in old.name))
@@ -521,15 +525,15 @@ def apply_world_materials(context, pack=None):
             replacements[old] = ImportSession.material(owner, texture, state, tint)
         if not replacements:
             raise WorldError('No matching textures found. Existing materials were left unchanged.')
-        targets = {o for o in objects if any(m in replacements for m in o.data.materials)}
+        targets = {o for o in objects if any(slot.material in replacements for slot in o.material_slots)}
         # Resolve all potentially shared mesh copies before assigning any slots.
         for obj in targets:
             if obj.data.users > 1:
                 obj.data = obj.data.copy()
         for obj in targets:
-            for i, mat in enumerate(obj.data.materials):
-                if mat in replacements:
-                    obj.data.materials[i] = replacements[mat]
+            for slot in obj.material_slots:
+                if slot.material in replacements:
+                    slot.material = replacements[slot.material]
         # Repeated preparation must not accumulate orphaned packed textures.
         old_images = {n.image for old in replacements if old.node_tree
                       for n in old.node_tree.nodes if n.type == 'TEX_IMAGE' and n.image}

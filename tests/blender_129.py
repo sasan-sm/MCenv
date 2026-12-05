@@ -112,7 +112,8 @@ colored = bpy.data.images.new('Colored resource pack', width=2, height=2)
 colored.pixels[:] = [.8,.2,.05,1]*4
 owner.image_cache['colored'] = colored
 precolored = material('grass_block', True, 'colored')
-check(len(precolored.node_tree.nodes) == 3, 'Precolored pack is not multiplied by another biome tint')
+check(len(precolored.node_tree.nodes) == 4 and precolored.node_tree.nodes['Add Color'].mute,
+      'Precolored pack keeps the user-controllable tint muted (2.0 policy)')
 for name, roughness, metallic in [('gold_block',.2,1),('water',0,0),('packed_ice',0,0),('red_stained_glass',0,0),('golden_carrot',.7,0),('spice',.7,0)]:
     node = material(name).node_tree.nodes.get('Principled BSDF')
     check(abs(node.inputs['Roughness'].default_value-roughness)<1e-6 and node.inputs['Metallic'].default_value == metallic, 'Exact category defaults: '+name)

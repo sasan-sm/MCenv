@@ -169,7 +169,7 @@ def refresh(material, settings):
             if image is not None and n.image != image:
                 n.image = image
         sockets = mix_sockets(n) if n.get('mcenv_tint') else None
-        if sockets:
+        if sockets and n.get('mcenv_tint_mode') != 'MANUAL':
             value = tint_value(settings, n)
             if any(abs(sockets[2].default_value[i] - value[i]) > 1e-6 for i in range(4)):
                 sockets[2].default_value = value
@@ -297,12 +297,16 @@ def prepare(material, settings, kind):
     # animation, alpha, normals, roughness and every downstream shader branch.
     stages = [n for n in tree.nodes if mix_sockets(n) and
               (flag(n, 'MCPREP_saturate') or n.name == 'Add Color') and
-              n.blend_type == 'MULTIPLY' and not n.mute and
+              n.blend_type == 'MULTIPLY' and
               not mix_sockets(n)[2].is_linked and mix_sockets(n)[3].is_linked]
     if stages:
         for n in stages:
             n['mcenv_tint'] = kind
             n['mcenv_baseline'] = (1., 1., 1.)
+            from .shaders import is_grayscale
+            n['mcenv_tint_auto'] = is_grayscale(image) if image else not n.mute
+            if n.get('mcenv_tint_mode', 'AUTO') == 'AUTO':
+                n.mute = not n['mcenv_tint_auto']
             mix_sockets(n)[0].default_value = 1
             n.label = 'MCenv biome / MCprep Add Color'
         refresh(material, settings)

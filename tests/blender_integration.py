@@ -259,10 +259,10 @@ with tempfile.TemporaryDirectory(prefix='mcenv_test_') as temp:
     s.min_x=s.max_x=s.min_y=s.max_y=s.min_z=s.max_z=0
     s.resources=str(resources); s.mode='CHUNKS'
     check(bpy.ops.mcenv.import_world()=={'FINISHED'},'Tinted JSON block model import')
-    check(all(not mat.node_tree.animation_data or not mat.node_tree.animation_data.drivers
+    check(all(not any(n.get('MCPREP_saturate') and not n.mute for n in mat.node_tree.nodes)
               for c in import_collections() if c['mcenv_source']==s.folder
               for obj in c.objects for mat in obj.data.materials),
-          'Already-colored fixture image is not double-tinted (MCprep policy)')
+          'Already-colored fixture retains a muted tint stage without double-tinting (2.0 policy)')
     p=bpy.context.scene.mc_env
     p.biome='DESERT'
     expected=addon.engine.biome_color(p,'GRASS')

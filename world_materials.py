@@ -14,10 +14,11 @@ from .world_models import resource_path, surface_definition, tint_kind
 from .shaders import color_mix, mix_sockets, principled_defaults, is_grayscale, category
 
 
-def load_image(owner, texture):
+def load_image(owner, texture, raw=None):
     if texture in owner.image_cache:
         return owner.image_cache[texture]
-    raw = owner.resources.read(resource_path(texture, 'textures', '.png')) if texture else None
+    if raw is None:
+        raw = owner.resources.read(resource_path(texture, 'textures', '.png')) if texture else None
     if not raw:
         owner.missing_textures.add(texture)
         owner.image_cache[texture] = None
@@ -31,16 +32,27 @@ def load_image(owner, texture):
         image.pack()
         image.filepath = '//MCenv_textures/' + texture.replace(':', '/') + '.png'
     image['mcenv_texture'] = texture
+    from .animation_data import parse_animation
+    # Resolve the sidecar from the SAME provider as the PNG, not a lower pack.
+    path = resource_path(texture, 'textures', '.png')
+    meta = (owner.resources.texture_metadata(path) if hasattr(owner.resources, 'texture_metadata')
+            else owner.resources.json(path + '.mcmeta'))
+    try:
+        parse_animation(meta, *image.size)
+        image['mcenv_mcmeta'] = json.dumps(meta)
+    except (ValueError, TypeError) as exc:
+        image['mcenv_mcmeta'] = '{}'
+        print('MCenv invalid animation metadata:', texture, str(exc))
     owner.image_cache[texture] = image
     return image
 
 
-def texture_node(owner, nodes, links, texture, role='diffuse'):
+def texture_node(owner, nodes, links, texture, role='diffuse', raw=None):
     # Diffuse and emission may intentionally reference the same source image.
     for existing in nodes:
         if existing.type == 'TEX_IMAGE' and existing.get('mcenv_texture') == texture:
             return existing
-    image = load_image(owner, texture)
+    image = load_image(owner, texture, raw)
     if not image:
         return None
     node = nodes.new('ShaderNodeTexImage')
@@ -50,40 +62,30 @@ def texture_node(owner, nodes, links, texture, role='diffuse'):
     node.image, node.interpolation = image, 'Closest'
     node.extension = 'REPEAT'
     nodes.active = node
-    # Minecraft .mcmeta may use rectangular frames and a nonzero first frame.
-    meta = owner.resources.json(resource_path(texture, 'textures', '.png.mcmeta'))
-    animation = meta.get('animation')
-    if animation is not None:
-        animation = animation or {}
-        width, height = image.size
-        fw = int(animation.get('width', width if 'height' in animation else min(width, height)))
-        fh = int(animation.get('height', height if 'width' in animation else min(width, height)))
-        if fw > 0 and fh > 0 and width >= fw and height >= fh:
-            cols, rows = width // fw, height // fh
-            frames = animation.get('frames') or [0]
-            first = frames[0]
-            first = int(first.get('index', 0) if isinstance(first, dict) else first) % (cols * rows)
-            uv = nodes.new('ShaderNodeTexCoord')
-            mapping = nodes.new('ShaderNodeVectorMath')
-            mapping.operation = 'MULTIPLY_ADD'
-            mapping.inputs[1].default_value = (fw / width, fh / height, 1)
-            mapping.inputs[2].default_value = ((first % cols) * fw / width,
-                                             1 - (first // cols + 1) * fh / height, 0)
-            links.new(uv.outputs['UV'], mapping.inputs[0])
-            links.new(mapping.outputs[0], node.inputs['Vector'])
     return node
 
 
-def tinted_output(owner, nodes, links, output, state, tint):
+def animated_outputs(owner, mat, tex):
+    from .texture_animation import node_metadata, attach
+    if tex.get('mcenv_animated'):
+        return attach(owner.scene, mat, tex, None)
+    data = node_metadata(tex)
+    return attach(owner.scene, mat, tex, data) if data else (tex.outputs['Color'], tex.outputs['Alpha'])
+
+
+def tinted_output(owner, nodes, links, output, state, tint, image=None):
     if not tint:
         return output
-    # Like MCprep, already-colored resource-pack images are not tinted twice.
-    if not is_grayscale(output.node.image):
-        return output
+    # Always retain the reference Add Color stage, muted for colored packs.
+    image = image or output.node.image
     kind = tint_kind(state, tint)
     mix = color_mix(nodes)
     mix.label = 'MCenv biome / MCprep Add Color'
     mix['MCPREP_saturate'] = True
+    mix['mcenv_native_tint'] = kind
+    mix['mcenv_tint_auto'] = is_grayscale(image)
+    mix['mcenv_tint_mode'] = 'AUTO'
+    mix.mute = not is_grayscale(image)
     _, a, b, result = mix_sockets(mix)
     b.default_value = tuple(getattr(owner.scene.mcenv_world, 'tint_' + kind)) + (1,)
     for channel in range(3):
@@ -144,7 +146,7 @@ def prepare_material(owner, mat, texture, state, tint):
     mat['mcenv_block'], mat['mcenv_texture'] = state[0], texture
     mat['mcenv_native'], mat['mcenv_tint'] = True, bool(tint)
     mat['mcenv_state'] = json.dumps(dict(state[1]), sort_keys=True)
-    mat['mcenv_shader_version'] = 129
+    mat['mcenv_shader_version'] = 200
     mat['mcenv_shader_scene'] = owner.scene
     nodes, links = mat.node_tree.nodes, mat.node_tree.links
     if mat.node_tree.animation_data:
@@ -166,14 +168,15 @@ def prepare_material(owner, mat, texture, state, tint):
         tex = texture_node(owner, nodes, links, source)
         if tex is None:
             continue
-        layer = tinted_output(owner, nodes, links, tex.outputs['Color'], state, colored)
+        tex_color, tex_alpha = animated_outputs(owner, mat, tex)
+        layer = tinted_output(owner, nodes, links, tex_color, state, colored, tex.image)
         if color is None:
-            color, alpha = layer, tex.outputs['Alpha']
+            color, alpha = layer, tex_alpha
         else:
             # The opaque dirt face remains visible through the grass overlay.
             mix = color_mix(nodes, 'Grass overlay over dirt', blend='MIX')
             factor, a, b, result = mix_sockets(mix)
-            links.new(tex.outputs['Alpha'], factor)
+            links.new(tex_alpha, factor)
             links.new(color, a)
             links.new(layer, b)
             color = result
@@ -183,7 +186,7 @@ def prepare_material(owner, mat, texture, state, tint):
             coverage.name = coverage.label = 'Layer coverage'
             coverage.data_type = 'FLOAT'
             coverage.inputs[3].default_value = 1
-            links.new(tex.outputs['Alpha'], coverage.inputs[0])
+            links.new(tex_alpha, coverage.inputs[0])
             links.new(alpha, coverage.inputs[2])
             alpha = coverage.outputs[0]
     for source, strength in spec.get('emission', []):
@@ -192,16 +195,17 @@ def prepare_material(owner, mat, texture, state, tint):
             continue
         # Alpha-mask the light, not the entire plant: transparent/black areas
         # of a firefly glow map must never overwrite its diffuse foliage.
+        tex_color, tex_alpha = animated_outputs(owner, mat, tex)
         glow = color_mix(nodes, 'Emission texture x alpha mask')
         _, a, b, result = mix_sockets(glow)
-        links.new(tex.outputs['Color'], a)
-        links.new(tex.outputs['Alpha'], b)
+        links.new(tex_color, a)
+        links.new(tex_alpha, b)
         links.new(result, shader.inputs['Emission Color'])
         shader.inputs['Emission Strength'].default_value = float(strength)
         if alpha is not None:
             union = nodes.new('ShaderNodeMath'); union.operation = 'MAXIMUM'
             union.label = 'Diffuse + glow coverage'
-            links.new(alpha, union.inputs[0]); links.new(tex.outputs['Alpha'], union.inputs[1])
+            links.new(alpha, union.inputs[0]); links.new(tex_alpha, union.inputs[1])
             alpha = union.outputs[0]
     if color is not None:
         links.new(color, shader.inputs['Base Color'])
@@ -222,6 +226,8 @@ def prepare_material(owner, mat, texture, state, tint):
             links.new(geom.outputs['Backfacing'], gate.inputs[1])
             alpha = gate.outputs[0]
         links.new(alpha, shader.inputs['Alpha'])
+    from .shader_passes import apply_native_passes
+    apply_native_passes(owner, mat, shader, texture, state)
     from .appearance import finish
     finish(owner.scene, mat, native=True)
     layout_material_nodes(mat)
