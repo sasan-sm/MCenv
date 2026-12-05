@@ -201,6 +201,25 @@ class Resources:
                 return target.read_bytes()
         return self.fallback.read(path) if self.fallback else None
 
+    def texture_metadata(self, image_path):
+        """PNG overrides suppress inherited animation, matching Java pack rules."""
+        owns_image = ((image_path in self.archive.NameToInfo) if self.archive else
+                      bool(self.path and (self.path / image_path).is_file()))
+        if not owns_image:
+            return self.fallback.texture_metadata(image_path) if self.fallback else {}
+        sidecar = image_path + '.mcmeta'
+        if self.archive:
+            info = self.archive.NameToInfo.get(sidecar)
+            raw = self.archive.read(info) if info and info.file_size <= 1024 * 1024 else None
+        else:
+            path = self.path / sidecar
+            raw = path.read_bytes() if path.is_file() and path.stat().st_size <= 1024 * 1024 else None
+        try:
+            return json.loads(raw) if raw else {}
+        except (ValueError, UnicodeError):
+            self.warnings.add('Invalid texture metadata: ' + sidecar)
+            return {}
+
     def json(self, path):
         if path not in self.json_cache:
             raw = self.read(path)
