@@ -56,13 +56,15 @@ def finish(scene, material, reflective=False, native=False, saturation_only=Fals
     neutral = abs(scene.mc_env.material_saturation - 1.0) < 1e-6
     material['mcenv_shader_scene'] = scene
     group = None if neutral else style_group(scene)
-    for shader in list(tree.nodes):
-        if shader.type != 'BSDF_PRINCIPLED':
-            continue
+    # Filter BEFORE editing. A snapshot of ALL nodes can contain a finish
+    # wrapper deleted earlier in this loop; reading its .type is use-after-free
+    # in Blender's RNA (the supplied Windows strlen crash).
+    shaders = [n for n in tree.nodes if n.type in {'BSDF_PRINCIPLED', 'BSDF_GLASS', 'BSDF_DIFFUSE'}]
+    for shader in shaders:
         # Native defaults were already applied by the shared builder.
-        if not native and not reflective and not saturation_only:
+        if shader.type == 'BSDF_PRINCIPLED' and not native and not reflective and not saturation_only:
             principled_defaults(shader, material.get('mcenv_block', material.name), preserve=True)
-        socket = shader.inputs['Base Color']
+        socket = shader.inputs['Base Color' if shader.type == 'BSDF_PRINCIPLED' else 'Color']
         # Color finishing belongs before the owned border wrapper: do not
         # saturate its line color or stack a second finish around it.
         seen = set()
@@ -76,12 +78,17 @@ def finish(scene, material, reflective=False, native=False, saturation_only=Fals
         if existing and existing.get('mcenv_color_finish'):
             if neutral:
                 inp = existing.inputs['Color']
-                if inp.is_linked:
-                    tree.links.new(inp.links[0].from_socket, socket)
-                else:
-                    value = inp.default_value[:]
-                    tree.links.remove(socket.links[0])
-                    socket.default_value = value
+                source = inp.links[0].from_socket if inp.is_linked else None
+                value = inp.default_value[:]
+                # A wrapper may feed multiple shaders. Restore all consumers
+                # while it is alive, then discard it once; no stale RNA reads.
+                for edge in list(existing.outputs['Color'].links):
+                    destination = edge.to_socket
+                    if source is not None:
+                        tree.links.new(source, destination)
+                    else:
+                        tree.links.remove(edge)
+                        destination.default_value = value
                 tree.nodes.remove(existing)
             else:
                 existing.mute = neutral
