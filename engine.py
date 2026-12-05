@@ -1021,7 +1021,9 @@ def handler_pairs():
 
 
 def register():
-    migrate_atlas_tags()
+    # bpy.data is restricted (_RestrictData) while the add-on registers,
+    # so defer the one-time migration until the event loop resumes.
+    bpy.app.timers.register(migrate_atlas_tags, first_interval=.1)
     for items,func in handler_pairs():
         if func not in items: items.append(func)
 
