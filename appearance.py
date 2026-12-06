@@ -1,11 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Scene-local color finishing. MCprep reference: generate.matgen_cycles_simple.
-
-Only the untextured specular lobe is disabled, not the color-managed texture.
-No exposure, view transform, image pixels, alpha or normal links are changed.
-"""
+"""Scene-local saturation and restorable tint copies; never rewrite PBR graphs."""
 import bpy
-from .shaders import principled_defaults, category
 
 
 def style_group(scene):
@@ -42,7 +37,7 @@ def update(self, context):
         if (abs(previous - 1.0) < 1e-6) != (abs(value - 1.0) < 1e-6):
             for mat in bpy.data.materials:
                 if mat.use_nodes and mat.get('mcenv_shader_scene') == self.id_data:
-                    finish(self.id_data, mat, native=bool(mat.get('mcenv_native')), saturation_only=True)
+                    finish(self.id_data, mat)
         self['mcenv_saturation_applied'] = value
     group = self.appearance_group
     if group and group.nodes.get('Saturation'):
@@ -51,7 +46,7 @@ def update(self, context):
             socket.default_value = self.material_saturation
 
 
-def finish(scene, material, reflective=False, native=False, saturation_only=False):
+def finish(scene, material):
     tree = material.node_tree
     neutral = abs(scene.mc_env.material_saturation - 1.0) < 1e-6
     material['mcenv_shader_scene'] = scene
@@ -61,9 +56,6 @@ def finish(scene, material, reflective=False, native=False, saturation_only=Fals
     # in Blender's RNA (the supplied Windows strlen crash).
     shaders = [n for n in tree.nodes if n.type in {'BSDF_PRINCIPLED', 'BSDF_GLASS', 'BSDF_DIFFUSE'}]
     for shader in shaders:
-        # Native defaults were already applied by the shared builder.
-        if shader.type == 'BSDF_PRINCIPLED' and not native and not reflective and not saturation_only:
-            principled_defaults(shader, material.get('mcenv_block', material.name), preserve=True)
         socket = shader.inputs['Base Color' if shader.type == 'BSDF_PRINCIPLED' else 'Color']
         # Color finishing belongs before the owned border wrapper: do not
         # saturate its line color or stack a second finish around it.
@@ -109,66 +101,14 @@ def finish(scene, material, reflective=False, native=False, saturation_only=Fals
         tree.links.new(node.outputs['Color'], socket)
 
 
-class MCENV_OT_finish_materials(bpy.types.Operator):
-    bl_idname = 'mcenv.finish_materials'
-    bl_label = 'Improve Selected Shaders'
-    bl_description = 'Use MCprep-style matte shading and adjustable saturation on owned copies; preserve texture, alpha, normals and PBR maps'
-    bl_options = {'REGISTER', 'UNDO'}
-
-    def execute(self, context):
-        scene, p = context.scene, context.scene.mc_env
-        if any(r.object in context.selected_objects for r in scene.mcenv_wireframe.objects if r.object):
-            self.report({'WARNING'}, 'Remove Wirframes from selected objects before preparing shaders, then add them again')
-            return {'CANCELLED'}
-        from .engine import owner
-        token = owner(scene)
-        records = {(r.object.as_pointer(), r.slot_index): i for i, r in enumerate(p.appearance_bindings) if r.object}
-        cache, count, prepared = {}, 0, set()
-        for obj in list(context.selected_objects):
-            if (obj.type != 'MESH' or obj.library or obj.override_library or obj.data.library
-                    or obj.get('mcenv_owner') or len(obj.users_scene) > 1):
-                continue
-            for index, slot in enumerate(obj.material_slots):
-                original = slot.material
-                if not original or not original.use_nodes:
-                    continue
-                if not any(n.type == 'BSDF_PRINCIPLED' for n in original.node_tree.nodes):
-                    continue
-                ri = records.get((obj.as_pointer(), index))
-                record = p.appearance_bindings[ri] if ri is not None else None
-                if record and record.bound == original:
-                    copy = original
-                else:
-                    copy = cache.get(original.as_pointer())
-                    if copy is None:
-                        copy = original.copy()
-                        copy.name = original.name + ' • MCenv Finish'
-                        copy['mcenv_finish_owner'] = token
-                        cache[original.as_pointer()] = copy
-                    if record is None:
-                        record = p.appearance_bindings.add()
-                        record.object, record.slot_index = obj, index
-                        records[(obj.as_pointer(), index)] = len(p.appearance_bindings) - 1
-                    record.original, record.original_link = original, slot.link
-                    slot.link, slot.material = 'OBJECT', copy
-                    record.bound = copy
-                if copy.as_pointer() not in prepared:
-                    name = str(original.get('mcenv_block', original.name))
-                    reflective = category(name, 'reflective') or category(name, 'metallic')
-                    finish(scene, copy, reflective, native=bool(copy.get('mcenv_native')))
-                    prepared.add(copy.as_pointer())
-                count += 1
-        self.report({'INFO'}, f'Improved {count} slots; unsupported or shared-scene objects skipped')
-        return {'FINISHED'} if count else {'CANCELLED'}
-
-
 class MCENV_OT_restore_finish(bpy.types.Operator):
     bl_idname = 'mcenv.restore_finish'
     bl_label = 'Restore Selected Shaders'
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
-        selected = {obj.as_pointer() for obj in context.selected_objects}
+        from .material_tools import selected_meshes
+        selected = {obj.as_pointer() for obj in selected_meshes(context)}
         if any(r.object and r.object.as_pointer() in selected for r in context.scene.mcenv_wireframe.objects):
             self.report({'WARNING'}, 'Remove Wirframes from selected objects before restoring shaders')
             return {'CANCELLED'}
@@ -190,7 +130,7 @@ class MCENV_OT_restore_finish(bpy.types.Operator):
         return {'FINISHED'}
 
 
-CLASSES = (MCENV_OT_finish_materials, MCENV_OT_restore_finish)
+CLASSES = (MCENV_OT_restore_finish,)
 
 
 def register():

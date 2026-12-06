@@ -291,8 +291,7 @@ def prepare(material, settings, kind):
     if not targets: return False
     images = diffuse_images(material)
     image = images[0] if len(images) == 1 else None
-    mode = settings.biome_texture_mode
-    baseline, _ = image_baseline(image, kind not in {'WATER','DRY_FOLIAGE'} and mode != 'COLORED')
+    baseline, _ = image_baseline(image, kind not in {'WATER','DRY_FOLIAGE'})
     # Replace MCprep's active grayscale tint in place. This preserves its
     # animation, alpha, normals, roughness and every downstream shader branch.
     stages = [n for n in tree.nodes if mix_sockets(n) and
@@ -311,7 +310,6 @@ def prepare(material, settings, kind):
             n.label = 'MCenv biome / MCprep Add Color'
         refresh(material, settings)
         return True
-    if mode == 'GRAYSCALE': baseline = (1., 1., 1.)
     for socket in targets:
         source = socket.links[0].from_socket if socket.is_linked else None
         n = color_mix(tree.nodes, 'MCenv Biome tint')
@@ -370,24 +368,24 @@ def bind(scene, objects):
             record = settings.material_bindings[record_index] if record_index is not None else None
             if record and old == record.bound and old.get('mcenv_biome_owner') == token:
                 # Re-running MCprep Prep Materials may replace this copy's nodes.
-                if (old.get('mcenv_kind') == kind and old.get('mcenv_mode') == settings.biome_texture_mode
+                if (old.get('mcenv_kind') == kind
                         and (kind != 'GRASS_SIDE' or old.get('mcenv_side_version') == 2)):
                     if prepare(old, settings, kind):
                         counts['slots'] += 1
                     else: counts['unsupported'] += 1
                     continue
-                # Changing mode/kind rebuilds from the original, never stacks.
+                # Changing kind rebuilds from the original, never stacks.
                 base = record.original or old
             else:
                 base = old
-            key = (base.as_pointer(), kind, settings.biome_texture_mode)
+            key = (base.as_pointer(), kind)
             mat = cache.get(key)
             if mat is None:
                 mat = base.copy()
                 mat.name = base.name.split(' • MCenv', 1)[0]+' • MCenv '+kind
                 mat['mcenv_biome_owner'] = token
                 mat['mcenv_source_name'] = base.get('mcenv_source_name', base.name)
-                mat['mcenv_kind'] = kind; mat['mcenv_mode'] = settings.biome_texture_mode
+                mat['mcenv_kind'] = kind
                 if not prepare(mat, settings, kind):
                     bpy.data.materials.remove(mat)
                     counts['unsupported'] += 1; continue

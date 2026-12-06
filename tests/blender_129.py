@@ -81,7 +81,7 @@ check(abs(bsdf.inputs['Roughness'].default_value-.7)<1e-6 and bsdf.inputs['Specu
 check(tex.interpolation == 'Closest' and image.colorspace_settings.name == 'sRGB', 'Nearest texture with unchanged sRGB interpretation')
 scene.mc_env.material_saturation = 1.4
 check(sum(bool(n.get('mcenv_color_finish')) for n in mat.node_tree.nodes) == 1, 'Explicit saturation adds one shared finish')
-addon.appearance.finish(scene, mat, native=True)
+addon.appearance.finish(scene, mat)
 check(len(mat.node_tree.nodes) == 5, 'Repeated non-neutral finish does not stack')
 scene.mc_env.material_saturation = 1
 check(len(mat.node_tree.nodes) == 4 and bsdf.inputs['Base Color'].links[0].from_node == mix, 'Returning to neutral removes the optional finish entirely')

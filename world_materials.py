@@ -226,9 +226,7 @@ def prepare_material(owner, mat, texture, state, tint):
             links.new(geom.outputs['Backfacing'], gate.inputs[1])
             alpha = gate.outputs[0]
         links.new(alpha, shader.inputs['Alpha'])
-    from .shader_passes import apply_native_passes
-    apply_native_passes(owner, mat, shader, texture, state)
     from .appearance import finish
-    finish(owner.scene, mat, native=True)
+    finish(owner.scene, mat)
     layout_material_nodes(mat)
     return mat

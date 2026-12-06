@@ -10,9 +10,12 @@ import sys
 import tempfile
 import bpy
 
-ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT))
-import mc_env as addon
+ROOT = Path(__file__).resolve().parents[1]
+import importlib.util
+spec = importlib.util.spec_from_file_location('mc_env', ROOT/'__init__.py', submodule_search_locations=[str(ROOT)])
+addon = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = addon
+spec.loader.exec_module(addon)
 from mc_env import world_materials as wm, shaders, texture_animation as animation
 from mc_env.material_tools import tint_mode
 addon.register()
@@ -51,14 +54,14 @@ def material(name='oak_leaves', tint=True, texture='minecraft:block/oak_leaves')
 
 
 mat = material()
-check(addon.bl_info['version'] == (1,0,7), 'Version 2.0.0 registered on ' + bpy.app.version_string)
+check(addon.bl_info['version'] == (1,0,8), 'Version 2.1.0 registered on ' + bpy.app.version_string)
 check(len(mat.node_tree.nodes)==4, 'Reference four-node grayscale tint shader')
 check(len(mat.node_tree.animation_data.drivers)==3, 'Native biome drivers retained')
 # Exact supplied crash path: graph order means a removed finish wrapper is
 # later in the old snapshot. Repeat both transitions and manual node edits.
 for iteration in range(200):
     scene.mc_env.material_saturation = 1.4
-    addon.appearance.finish(scene, mat, native=True)
+    addon.appearance.finish(scene, mat)
     scene.mc_env.material_saturation = 1
 check(len(mat.node_tree.nodes)==4, '400 saturation transitions with no freed-node dereference or stacking')
 # Shared finish node fans out to two shaders; remove it only once.
@@ -81,8 +84,8 @@ check(not orange.node_tree.animation_data or len(orange.node_tree.animation_data
 shaders.mix_sockets(mix)[2].default_value=(.8,.15,.03,1)
 scene.frame_set(2)
 check(abs(shaders.mix_sockets(mix)[2].default_value[0]-.8)<1e-6, 'Manual RGB is not overwritten on next frame')
-tint_mode(scene, mix, 'AUTO')
-check(mix.mute and len(orange.node_tree.animation_data.drivers)==3, 'Auto restores mute policy and biome drivers')
+tint_mode(scene, mix, 'ENABLE')
+check(not mix.mute and len(orange.node_tree.animation_data.drivers)==3, 'Add Color restores biome drivers')
 
 # Real node graph animations, including interpolation and timing while sky off.
 scene.mc_env.enabled=False
@@ -120,54 +123,24 @@ g2=next(n.node_tree for n in fire2.node_tree.nodes if n.type=='GROUP' and n.node
 check(g1==g2, 'Identical timeline groups shared across materials in a scene')
 check(animation.bind_material(scene,fire)==0, 'Repeated texture animation detection is idempotent')
 
-# PBR pass discovery with a local synthetic resource pack.
-with tempfile.TemporaryDirectory() as temp:
-    folder=Path(temp)/'assets/minecraft/textures/block'; folder.mkdir(parents=True)
-    for name,color in [('stone',(.4,.4,.4,1)),('stone_n',(.5,.5,1,1)),('stone_s',(.8,.2,.3,1))]:
-        im=image(name+'.png',color); im.filepath_raw=str(folder/(name+'.png')); im.file_format='PNG'; im.save()
-    from mc_env.world_models import Resources
-    resources=Resources(temp)
-    old_resources=owner.resources; owner.resources=resources
-    for mode in ('SIMPLE','SPECULAR','SEUS'):
-        scene.mc_env.shader_profile=mode
-        pbr=material('stone',False,'minecraft:block/stone')
-        shader=pbr.node_tree.nodes['Principled BSDF']
-        if mode=='SIMPLE':
-            check(len([n for n in pbr.node_tree.nodes if n.type=='TEX_IMAGE'])==1, 'Simple does not load unused PBR passes')
-        else:
-            check(shader.inputs['Normal'].is_linked and shader.inputs['Roughness'].is_linked, mode+' discovers and connects normal/specular')
-            check(pbr.node_tree.nodes['Normal Texture'].image.colorspace_settings.name=='Non-Color', mode+' normal uses non-color data')
-            if mode=='SEUS':
-                check(shader.inputs['Metallic'].is_linked and shader.inputs['Emission Strength'].is_linked, 'SEUS green metallic and blue emission connected')
-    resources.close(); owner.resources=old_resources
-scene.mc_env.shader_profile='SPECIAL'
-water=material('water',True)
-glass=material('glass',False)
-check(any(n.type=='BSDF_GLASS' and abs(n.inputs['IOR'].default_value-1.333)<1e-5 for n in water.node_tree.nodes), 'Reference water IOR and Glass/Transparent path')
-check(any(n.type=='BSDF_DIFFUSE' for n in glass.node_tree.nodes) and any(n.type=='BSDF_GLASS' for n in glass.node_tree.nodes), 'Reference glass Glass/Diffuse path')
-for _ in range(10):
-    scene.mc_env.material_saturation=1.2; scene.mc_env.material_saturation=1
-check(not any(n.get('mcenv_color_finish') for n in glass.node_tree.nodes), 'Special surface saturation transitions also safe')
-scene.mc_env.shader_profile='SIMPLE'
-
 # Selected-only material copies, direct muting and restoring original slots.
 bpy.ops.object.select_all(action='DESELECT')
 bpy.ops.mesh.primitive_plane_add()
 obj=bpy.context.object; obj.data.materials.append(orange)
 other=obj.copy(); other.data=obj.data; scene.collection.objects.link(other)
 other.select_set(False); obj.select_set(True)
-check(bpy.ops.mcenv.tint_mode(mode='MUTE')=={'FINISHED'}, 'Selected-object tint operator executes')
+check(bpy.ops.mcenv.tint_mode(mode='MANUAL')=={'FINISHED'}, 'Selected-object tint operator executes')
 check(obj.active_material!=other.active_material and other.active_material==orange, 'Unselected shared-mesh object unchanged')
 check(bpy.ops.mcenv.restore_finish()=={'FINISHED'} and obj.active_material==orange, 'Restore Selected Shaders restores original')
-# External OBJ-style graph can be converted and restored without a client JAR.
+# External OBJ-style graph gains tint without replacing its PBR graph.
 external=bpy.data.materials.new('orange_poplar_leaves'); external.use_nodes=True
 tex=external.node_tree.nodes.new('ShaderNodeTexImage'); tex.image=colored
 tex['MCPREP_diffuse']=True
 external.node_tree.links.new(tex.outputs['Color'], external.node_tree.nodes['Principled BSDF'].inputs['Base Color'])
 obj.data.materials[0]=external
-check(bpy.ops.mcenv.build_reference_shaders()=={'FINISHED'}, 'External reference shader builder executes without MCprep installed')
-check(not obj.active_material.get('mcenv_native') and obj.active_material.node_tree.nodes['Add Color'].mute, 'External shader not misclassified as native world material')
-check(bpy.ops.mcenv.restore_finish()=={'FINISHED'} and obj.active_material==external, 'External rebuild preserves a restorable original')
+check(bpy.ops.mcenv.tint_mode(mode='ENABLE')=={'FINISHED'}, 'External tint works without MCprep installed')
+check(not obj.active_material.get('mcenv_native') and not obj.active_material.node_tree.nodes['Add Color'].mute, 'External tint enabled without native reclassification')
+check(bpy.ops.mcenv.restore_finish()=={'FINISHED'} and obj.active_material==external, 'External tint preserves a restorable original')
 # Detect metadata on external textures; repeated invocation must allocate nothing.
 external.node_tree.nodes[tex.name].image=atlas
 check(bpy.ops.mcenv.bind_atlas()=={'FINISHED'}, 'Selected external .mcmeta animation operator executes')
@@ -182,7 +155,7 @@ check(not any(n.get('mcenv_color_finish') for n in mat.node_tree.nodes), 'RNA sa
 addon.engine.render_end(scene); addon.engine.flush_pending()
 check(any(n.get('mcenv_color_finish') for n in mat.node_tree.nodes), 'Deferred render settings apply afterwards')
 scene.mc_env.material_saturation=1
-artifacts=ROOT/'artifacts'; artifacts.mkdir(exist_ok=True)
+artifacts=ROOT.parent/'artifacts'; artifacts.mkdir(exist_ok=True)
 for existing in list(scene.objects):
     if existing != obj: bpy.data.objects.remove(existing, do_unlink=True)
 obj.data.materials[0]=animated
@@ -214,10 +187,10 @@ for frame in (1,2,3):
 check(colors[0][0] > colors[2][0]+.2 and colors[2][1] > colors[2][0]+.2, 'Actual frame renders switch from yellow frame 3 to green frame 1')
 check(colors[2][0] < colors[1][0] < colors[0][0], 'Rendered intermediate tick visibly interpolates color')
 for im in (base, colored, atlas, static_atlas): im.pack()
-bpy.ops.wm.save_as_mainfile(filepath=str(artifacts/'MCenv-2.0.0-test.blend'))
+bpy.ops.wm.save_as_mainfile(filepath=str(artifacts/'MCenv-2.1.0-test.blend'))
 # Remove every group name from runtime cache, then let load handlers rebuild it.
 animation._GROUPS.clear()
-bpy.ops.wm.open_mainfile(filepath=str(artifacts/'MCenv-2.0.0-test.blend'))
+bpy.ops.wm.open_mainfile(filepath=str(artifacts/'MCenv-2.1.0-test.blend'))
 scene=bpy.context.scene
 check(bool(animation._GROUPS), 'Animation registry rebuilt on .blend load')
 scene.render.fps=20; scene.frame_set(3)

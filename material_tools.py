@@ -1,12 +1,20 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Explicit, undoable shader/tint operations on selected-object copies."""
-from pathlib import Path
-from types import SimpleNamespace
-import json
 import bpy
 from bpy.props import EnumProperty
 from .shaders import color_mix, mix_sockets, is_grayscale
 from .biome_materials import flag, diffuse_images, classify, normalized
+
+
+def selected_meshes(context):
+    """Properties editors do not expose context.selected_objects reliably."""
+    layer = context.view_layer
+    return [obj for obj in layer.objects if obj.type == 'MESH' and obj.select_get(view_layer=layer)]
+
+
+def active_material(context):
+    obj = context.view_layer.objects.active
+    return obj.active_material if obj and obj.type == 'MESH' else None
 
 
 def editable_materials(context, predicate=None):
@@ -20,7 +28,7 @@ def editable_materials(context, predicate=None):
     records = scene.mc_env.appearance_bindings
     indices = {(r.object.as_pointer(), r.slot_index): i for i, r in enumerate(records) if r.object}
     result = []
-    for obj in list(context.selected_objects):
+    for obj in selected_meshes(context):
         if (obj.type != 'MESH' or obj.library or obj.override_library or obj.data.library
                 or obj.get('mcenv_owner') or len(obj.users_scene) > 1):
             continue
@@ -96,7 +104,7 @@ def tint_mode(scene, node, mode):
     if 'mcenv_tint_auto' not in node:
         node['mcenv_tint_auto'] = not node.mute
     node['mcenv_tint_mode'] = mode
-    node.mute = (not node['mcenv_tint_auto']) if mode == 'AUTO' else mode == 'MUTE'
+    node.mute = False
     node.hide = False
     kind = node.get('mcenv_native_tint')
     if kind or mode == 'MANUAL':
@@ -116,143 +124,56 @@ def tint_mode(scene, node, mode):
 
 class MCENV_OT_tint_mode(bpy.types.Operator):
     bl_idname = 'mcenv.tint_mode'
-    bl_label = 'Set Selected Add Color'
-    bl_description = 'Control reference Add Color on selected-object copies; Manual removes tint drivers so the color is editable'
+    bl_label = 'Add Color'
+    bl_description = 'Enable biome tint on selected-object copies; Manual releases tint drivers for direct color editing'
     bl_options = {'REGISTER', 'UNDO'}
-    mode: EnumProperty(items=[('AUTO','Auto','Grayscale enabled; precolored textures muted'), ('ENABLE','Enable','Force biome multiply, including precolored textures'), ('MUTE','Mute','Bypass Add Color'), ('MANUAL','Manual Color','Enable Add Color and release biome control')])
+    mode: EnumProperty(items=[('ENABLE','Add Color','Force biome multiply, including precolored textures'), ('MANUAL','Manual Color','Enable Add Color and release biome control')], default='ENABLE')
 
     def execute(self, context):
         from .engine import _RENDERING
         if _RENDERING or bpy.app.is_job_running('RENDER'): return {'CANCELLED'}
         count = 0
+        selected = selected_meshes(context)
+        if any(r.object in selected for r in context.scene.mcenv_wireframe.objects if r.object):
+            self.report({'WARNING'}, 'Remove wireframes from selected objects before editing tint')
+            return {'CANCELLED'}
+        if not selected:
+            self.report({'WARNING'}, 'Select at least one editable mesh in the 3D View')
+            return {'CANCELLED'}
         def supports_tint(mat):
-            return (any(mix_sockets(n) and (flag(n, 'MCPREP_saturate') or n.get('mcenv_tint')) for n in mat.node_tree.nodes)
+            return (any(mix_sockets(n) and (flag(n, 'MCPREP_saturate') or n.name == 'Add Color' or n.get('mcenv_tint') or n.get('mcenv_native_tint')) for n in mat.node_tree.nodes)
                     or classify(mat) or any('leaves' in normalized(im.name) for im in diffuse_images(mat)))
         for mat in editable_materials(context, supports_tint):
             for node in ensure_tint(context.scene, mat):
                 tint_mode(context.scene, node, self.mode); count += 1
+            from .appearance import finish
+            finish(context.scene, mat)
         self.report({'INFO'}, f'{count} Add Color stages: {self.mode}')
         return {'FINISHED'} if count else {'CANCELLED'}
 
 
-class LocalMaps:
-    """Adapter for external diffuse images; never read outside sibling texture paths."""
-    def __init__(self, image):
-        self.path = Path(bpy.path.abspath(image.filepath, library=image.library))
-
-    def file(self, path):
-        name = path.rsplit('/', 1)[-1]
-        return self.path.parent / name
-
-    def read(self, path):
-        target = self.file(path)
-        return target.read_bytes() if target.is_file() and target.stat().st_size <= 16*1024*1024 else None
-
-    def json(self, path):
-        raw = self.read(path)
-        return json.loads(raw) if raw else {}
-
-
-class MCENV_OT_build_reference_shaders(bpy.types.Operator):
-    bl_idname = 'mcenv.build_reference_shaders'
-    bl_label = 'Build Reference Shaders'
-    bl_description = 'Rebuild selected per-texture materials using the chosen reference model, on restorable copies. Custom shader graphs are replaced; local 0..1 UVs required'
-    bl_options = {'REGISTER', 'UNDO'}
-
-    def execute(self, context):
-        from . import engine
-        if engine._RENDERING or bpy.app.is_job_running('RENDER'): return {'CANCELLED'}
-        if any(r.object in context.selected_objects for r in context.scene.mcenv_wireframe.objects if r.object):
-            self.report({'WARNING'}, 'Remove wireframes before rebuilding shaders'); return {'CANCELLED'}
-        from .world_materials import prepare_material
-        from .world_models import Resources
-        count, skipped = 0, 0
-        def supports_rebuild(mat):
-            if mat.get('mcenv_native'): return True
-            images = diffuse_images(mat)
-            return len(images) == 1 and images[0].source not in {'SEQUENCE', 'MOVIE', 'TILED'}
-        for mat in editable_materials(context, supports_rebuild):
-            native = bool(mat.get('mcenv_native'))
-            if native:
-                settings = context.scene.mcenv_world
-                pack = bpy.path.abspath(settings.texture_pack or settings.resources)
-                base = bpy.path.abspath(settings.resources) if settings.resources else ''
-                if not pack:
-                    skipped += 1; continue
-                resources = Resources(pack, base if base != pack else '')
-                texture = mat['mcenv_texture']
-                state = (mat['mcenv_block'], tuple(sorted(json.loads(mat.get('mcenv_state','{}')).items())))
-                tint = bool(mat.get('mcenv_tint'))
-                cache = {}
-            else:
-                images = diffuse_images(mat)
-                if len(images) != 1:
-                    skipped += 1; continue
-                image = images[0]
-                if image.source in {'SEQUENCE', 'MOVIE', 'TILED'}:
-                    skipped += 1; continue
-                resources = LocalMaps(image)
-                texture = 'minecraft:block/' + Path(image.filepath or image.name).stem
-                state = ('minecraft:' + normalized(mat.get('mcenv_source_name', mat.name)), ())
-                tint = bool(classify(mat)) or 'leaves' in state[0]
-                cache = {texture: image}
-            owner = SimpleNamespace(scene=context.scene, resources=resources, image_cache=cache, images=[], missing_textures=set())
-            try:
-                prepare_material(owner, mat, texture, state, tint)
-                if not native:
-                    mat['mcenv_native'] = False
-                    mat['mcenv_reference_shader'] = True
-                count += 1
-            finally:
-                if hasattr(resources, 'close'): resources.close()
-        engine.sync(context.scene)
-        self.report({'INFO'}, f'{count} reference shaders built; {skipped} unsupported materials skipped')
-        return {'FINISHED'} if count else {'CANCELLED'}
-
-
 def draw(layout, context):
-    box = layout.box(); box.label(text='Texture Shaders', icon='MATERIAL')
+    box = layout.column(align=True)
     box.enabled = not bpy.app.is_job_running('RENDER')
-    p = context.scene.mc_env
-    box.prop(p, 'shader_profile')
-    box.operator('mcenv.build_reference_shaders', icon='NODE_MATERIAL')
-    box.label(text='Rebuild replaces custom graphs on copies.')
-    box.prop(p, 'material_saturation')
-    box.operator('mcenv.finish_materials', text='Improve (Preserve Existing PBR)', icon='SHADING_RENDERED')
-    box.label(text='Add Color — selected materials')
-    row = box.row(align=True)
-    for mode, label in [('AUTO', 'Auto'), ('ENABLE', 'Enable'), ('MUTE', 'Mute')]:
-        row.operator('mcenv.tint_mode', text=label).mode = mode
+    box.operator_context = 'EXEC_DEFAULT'
+    box.operator('mcenv.tint_mode', text='Add Color', icon='COLOR').mode = 'ENABLE'
     box.operator('mcenv.tint_mode', text='Manual Color (Unlock Tint)').mode = 'MANUAL'
-    obj = context.object
-    mat = obj.active_material if obj and hasattr(obj, 'active_material') else None
+    mat = active_material(context)
     if mat and mat.use_nodes:
         for n in mat.node_tree.nodes:
             sockets = mix_sockets(n)
-            if sockets and (flag(n, 'MCPREP_saturate') or n.get('mcenv_tint')):
-                row = box.row(); row.prop(n, 'mute', text='Active: ' + n.name + ' muted')
+            if sockets and (flag(n, 'MCPREP_saturate') or n.get('mcenv_tint') or n.get('mcenv_native_tint')):
+                row = box.row(); row.prop(n, 'mute', text=n.name + ' muted')
                 color = box.row()
                 color.enabled = n.get('mcenv_tint_mode') == 'MANUAL'
                 color.prop(sockets[2], 'default_value', text='Tint color')
-                if not color.enabled: box.label(text='Choose Manual Color to edit biome-driven RGB.')
+                if not color.enabled: box.label(text='Choose Manual Color to edit tint RGB.')
     box.operator('mcenv.restore_finish', icon='LOOP_BACK')
+    box.separator()
+    box.prop(context.scene.mc_env, 'material_saturation')
 
 
-class MCENV_PT_texture_shaders(bpy.types.Panel):
-    bl_label = 'Texture Shaders / Animation'
-    bl_idname = 'MCENV_PT_texture_shaders'
-    bl_space_type = 'VIEW_3D'
-    bl_region_type = 'UI'
-    bl_category = 'MCenv'
-
-    def draw(self, context):
-        draw(self.layout, context)
-        self.layout.prop(context.scene.mc_env, 'texture_animate')
-        self.layout.prop(context.scene.mc_env, 'texture_fps')
-        self.layout.operator('mcenv.bind_atlas', text='Detect Selected .mcmeta')
-
-
-CLASSES = (MCENV_OT_tint_mode, MCENV_OT_build_reference_shaders, MCENV_PT_texture_shaders)
+CLASSES = (MCENV_OT_tint_mode,)
 
 
 def register():

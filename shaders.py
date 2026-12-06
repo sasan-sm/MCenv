@@ -52,8 +52,8 @@ def category(name, kind):
     return False
 
 
-def principled_defaults(shader, name='', preserve=False):
-    """Match MCprep Simple with reflections enabled; keep external PBR links."""
+def principled_defaults(shader, name=''):
+    """Default native Principled material; never used to rewrite external graphs."""
     reflective, metallic = category(name, 'reflective'), category(name, 'metallic')
     values = {'Roughness': .2 if metallic else 0.0 if reflective else .7,
               'Metallic': 1.0 if metallic else 0.0,
@@ -61,9 +61,6 @@ def principled_defaults(shader, name='', preserve=False):
     for key, value in values.items():
         socket = shader.inputs.get(key)
         if socket is not None and not socket.is_linked:
-            # Existing glass/water/PBR scalar choices are intentionally retained.
-            if preserve and (reflective or metallic or key == 'Metallic'):
-                continue
             socket.default_value = value
 
 

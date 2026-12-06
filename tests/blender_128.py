@@ -48,20 +48,29 @@ scene.collection.objects.link(other); other.location.x = 4
 original_mesh = obj.data
 uv_before = [tuple(d.uv) for d in obj.data.uv_layers.active.data]
 original_counts = (len(obj.data.vertices),len(obj.data.edges),len(obj.data.polygons))
+texture = mat.node_tree.nodes.new('ShaderNodeTexImage')
+texture.image = bpy.data.images.new('orange_poplar_leaves.png', width=2, height=2)
+texture.image.pixels[:] = [.5,.18,.025,1]*4
+texture['MCPREP_diffuse'] = True
+mat.node_tree.links.new(texture.outputs['Color'], shader.inputs['Base Color'])
+shader.inputs['Specular IOR Level'].default_value = .4
+shader.inputs['Roughness'].default_value = .31
 select(obj)
-check(bpy.ops.mcenv.finish_materials() == {'FINISHED'}, 'Selected external shader preparation')
+check(bpy.ops.mcenv.tint_mode(mode='ENABLE') == {'FINISHED'}, 'Selected external tint copy')
 finished = obj.active_material
 bsdf = next(n for n in finished.node_tree.nodes if n.type == 'BSDF_PRINCIPLED')
 check(other.active_material == mat and finished != mat, 'Unselected shared material remains untouched')
-check(bsdf.inputs['Specular IOR Level'].default_value == 0, 'MCprep-style zero white specular lobe')
-check(abs(bsdf.inputs['Roughness'].default_value-.7)<1e-6, 'MCprep-style roughness 0.7')
+check(abs(bsdf.inputs['Specular IOR Level'].default_value-.4)<1e-6, 'External specular preserved')
+check(abs(bsdf.inputs['Roughness'].default_value-.31)<1e-6, 'External roughness preserved')
 check(bsdf.inputs['Alpha'].is_linked and bsdf.inputs['Normal'].is_linked, 'Alpha and normal branches preserved')
 finish_nodes = len(finished.node_tree.nodes)
-bpy.ops.mcenv.finish_materials()
+bpy.ops.mcenv.tint_mode(mode='ENABLE')
 check(len(finished.node_tree.nodes) == finish_nodes, 'Repeated preparation does not stack finishing nodes')
 scene.mc_env.material_saturation = 1.3
 check(abs(scene.mc_env.appearance_group.nodes['Saturation'].inputs['Saturation'].default_value-1.3)<1e-6, 'Live saturation updates a shared group, not image pixels')
 scene.mc_env.material_saturation = 1
+bpy.ops.mcenv.tint_mode(mode='MANUAL')
+addon.material_tools.mix_sockets(finished.node_tree.nodes['Add Color'])[2].default_value = (1,1,1,1)
 p = scene.mcenv_wireframe
 p.width = .04
 check(wire.apply(scene,[obj]) == (1,1,0), 'Apply one UV border to a block face')
@@ -111,7 +120,7 @@ with tempfile.TemporaryDirectory(prefix='mcenv_128_') as temp:
     bpy.ops.wm.open_mainfile(filepath=save)
     scene=bpy.context.scene; p=scene.mcenv_wireframe; obj=bpy.data.objects['Block face']
     check(len(p.objects)==1 and p.objects[0].object==obj and p.group is not None, 'Wire settings and object references survive save/reload')
-finished = bpy.data.materials['orange_poplar_leaves • MCenv Finish']
+finished = bpy.data.materials['orange_poplar_leaves • MCenv Shader']
 mat = bpy.data.materials['orange_poplar_leaves']
 shader = next(n for n in mat.node_tree.nodes if n.type == 'BSDF_PRINCIPLED')
 wire.restore(scene,0)
@@ -138,7 +147,7 @@ wire.apply(scene,[obj])
 layer = obj.data.uv_layers.get(p.objects[0].uv_name)
 check([tuple(x.uv) for x in layer.data] == before, 'Tiled mode preserves negative and repeated UV extents')
 check([tuple(x.uv) for x in uv.data] == before, 'Tiled mode does not rewrite texture coordinates')
-check(bpy.ops.mcenv.finish_materials()=={'CANCELLED'}, 'Preparation cannot accidentally nest over active wire records')
+check(bpy.ops.mcenv.tint_mode(mode='ENABLE')=={'CANCELLED'}, 'Tint cannot accidentally nest over active wire records')
 p.mode = 'FACE'; wire.apply(scene,[obj])
 check({tuple(x.uv) for x in layer.data}=={(0,0),(1,0),(1,1),(0,1)}, 'Face mode normalizes borders independently from atlas or tiling')
 # Defer UI shader edits during a render, then flush at the next sync.
