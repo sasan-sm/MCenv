@@ -167,7 +167,7 @@ DRY_FOLIAGE = {
     'OCEAN':'a17448', 'PALE_GARDEN':'a0a69c', 'DAPPLED_FOREST':'8c3a04',
 }
 TEXTURE_SETS = [('MAIN','Main','Bundled main textures (default)'),
-                ('BB','BB','Bundled alternative textures')]
+                ('BARE_BONES','Bare Bones','Bundled Bare Bones textures')]
 
 
 def update(self, context):
@@ -248,7 +248,6 @@ def appearance_update(self, context):
 
 
 class MCENV_Settings(bpy.types.PropertyGroup):
-    shader_profile: EnumProperty(name='Shader model', description='Used by Build Reference Shaders and native Apply Materials; existing graphs are not changed until applied', items=[('SIMPLE', 'MCprep Simple', 'Matte Principled with texture alpha, tint and emission'), ('SPECULAR', 'MCprep Specular PBR', 'Normal map, inverted specular roughness and specular level'), ('SEUS', 'MCprep SEUS PBR', 'Red smoothness, green metallic, blue emission; not labPBR'), ('SPECIAL', 'MCprep Water / Glass', 'Reference Glass/Transparent water and Glass/Diffuse glass; Specular for other blocks')], default='SIMPLE')
     appearance_bindings: CollectionProperty(type=MCENV_MaterialBinding)
     appearance_group: PointerProperty(type=bpy.types.NodeTree)
     material_saturation: FloatProperty(name='Texture saturation', description='Optional scene-local saturation; 1 is the neutral MCprep Simple reference. Does not change exposure or biome RGB values', default=1.0, min=0, max=2, update=appearance_update)
@@ -259,9 +258,7 @@ class MCENV_Settings(bpy.types.PropertyGroup):
     fold_animate: BoolProperty(default=False, options={'SKIP_SAVE'})
     material_bindings: CollectionProperty(type=MCENV_MaterialBinding)
     biome_scope: EnumProperty(name='Apply to', items=[('SCENE','Entire imported scene','All editable meshes in this scene'),('SELECTED','Selected objects','Only selected editable meshes')], default='SCENE')
-    biome_texture_mode: EnumProperty(name='Texture colors', items=[('AUTO','Auto','Reuse active MCprep tint; compensate baked colors when possible'),('GRAYSCALE','Grayscale','Multiply untinted grayscale textures'),('COLORED','Already colored','Compensate estimated baked texture color')], default='AUTO')
-    block_texture_set: EnumProperty(name='Block textures', items=TEXTURE_SETS, default='MAIN', update=update)
-    sun_texture_set: EnumProperty(name='Sun textures', items=TEXTURE_SETS + [('BB_CELESTIAL','BB Celestial','Alternative bb/celestial/sun.png')], default='MAIN', update=update)
+    sun_texture_set: EnumProperty(name='Sun textures', items=TEXTURE_SETS, default='MAIN', update=update)
     moon_texture_set: EnumProperty(name='Moon textures', items=TEXTURE_SETS, default='MAIN', update=update)
     grass_side_overlay: PointerProperty(name='Grass side overlay', type=bpy.types.Image, description='Optional RGBA grass_block_side_overlay.png; empty uses the bundled default. Uses the side diffuse UVs, not a normal map', update=update)
     biome_atmosphere: BoolProperty(name='Biome sky color', description='Use temperature-based Overworld sky color without overwriting manual day/night colors; Nether and End always use their dimension atmosphere', default=False, update=update)
@@ -288,6 +285,7 @@ class MCENV_Settings(bpy.types.PropertyGroup):
     moon_phase: EnumProperty(name='Moon phase', items=[(str(i), n, '') for i,n in enumerate(['Full Moon','Waning Gibbous','Last Quarter','Waning Crescent','New Moon','Waxing Crescent','First Quarter','Waxing Gibbous'])], update=update)
     moon_tilt: FloatProperty(name='Moon angle', default=0, update=update)
     moon_scale: FloatProperty(name='Moon scale', description='Sprite size multiplier; 2.222222 gives the Java 40:100 full-card projection (about 5.725 degrees for the core)', default=MOON_SPRITE_SCALE, min=0, soft_max=5, precision=3, update=update)
+    stars: BoolProperty(name='Stars', description='Show stars in the Overworld Minecraft night sky', default=True, update=update)
     stars_resolution: EnumProperty(name='Star texture budget', description='Directional mask width; 2048 uses one quarter of the 4096 bake/GPU texture area', items=[('1024','Low (1024)','Lowest memory'),('2048','Balanced (2048)','Default memory/quality balance'),('4096','High (4096)','Original 1.2.5 resolution; more memory')], default='2048', update=update)
     stars_count: IntProperty(name='Star count', description='Number of stars in the night sky', default=420, min=0, soft_max=2000, max=10000, update=update)
     stars_size: FloatProperty(name='Star size', default=.045, min=.001, max=.15, update=update)
@@ -352,6 +350,8 @@ class MCENV_Settings(bpy.types.PropertyGroup):
     fold_sky: BoolProperty(default=False, options={'SKIP_SAVE'})
     fold_colors: BoolProperty(default=False, options={'SKIP_SAVE'})
     fold_cloud: BoolProperty(default=False, options={'SKIP_SAVE'})
+    fold_stars: BoolProperty(default=False, options={'SKIP_SAVE'})
+    fold_shaders: BoolProperty(default=True, options={'SKIP_SAVE'})
     fold_ground: BoolProperty(default=False, options={'SKIP_SAVE'})
     fold_fog: BoolProperty(default=False, options={'SKIP_SAVE'})
     fold_wind: BoolProperty(default=False, options={'SKIP_SAVE'})

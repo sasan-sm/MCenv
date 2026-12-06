@@ -188,10 +188,10 @@ def end_sky_setup(scene):
         tint=node(t,'ShaderNodeMixRGB','End sky tint',blend_type='MULTIPLY')
         tint.inputs[0].default_value=1
         # The project's Main asset is grayscale; supply the purple tint here.
-        # The BB alternative is already purple and needs only neutral darkening.
+        # The Bare Bones alternative is already purple and needs only neutral darkening.
         link(t,texture,'Color',tint,1)
     t.nodes['End sky tint'].inputs[2].default_value=rgba(rgb('281c33' if p.end_texture_set=='MAIN' else '282828'))
-    t.nodes['End sky texture'].image=assets.bundled_image('environment/'+p.end_texture_set.lower()+'/end_sky.png')
+    t.nodes['End sky texture'].image=assets.bundled_image('environment/'+('Bare Bones' if p.end_texture_set == 'BARE_BONES' else 'main')+'/end_sky.png')
     return t.nodes['End sky tint']
 
 
@@ -498,10 +498,10 @@ def stars_setup(scene, night):
         link(t,strength,0,color,1)
         blend=node(t,'ShaderNodeMixRGB','Star blend',blend_type='ADD'); blend.inputs[0].default_value=1
         link(t,color,0,blend,2)
-    t.nodes['Star texture mask'].image=star_map(scene)
+    if p.stars: t.nodes['Star texture mask'].image=star_map(scene)
     t.nodes['Star rotation'].inputs['Angle'].default_value=-math.radians(p.rotation)
     t.nodes['Star tint'].inputs[2].default_value=rgba(p.night_stars)
-    t.nodes['Star strength'].inputs[1].default_value=night*p.stars_strength if p.sky_mode=='MINECRAFT' and p.dimension=='OVERWORLD' else 0
+    t.nodes['Star strength'].inputs[1].default_value=night*p.stars_strength if p.stars and p.sky_mode=='MINECRAFT' and p.dimension=='OVERWORLD' else 0
     blend=t.nodes['Star blend']
     link(t,t.nodes['Base sky'],0,blend,1)
     link(t,blend,0,t.nodes['Sun sprite Blend'],1)

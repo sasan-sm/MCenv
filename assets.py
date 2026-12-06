@@ -9,7 +9,7 @@ MOON_PHASES = ('full_moon', 'waning_gibbous', 'third_quarter',
 
 
 def bundled_image(relative_path):
-    # Use a relative asset tag, not a basename: main/bb and all eight lunar
+    # Use a relative asset tag, not a basename: Main/Bare Bones and all eight lunar
     # phases must remain distinct, including after saving/reopening a blend.
     for image in bpy.data.images:
         if image.get('mcenv_asset') == relative_path:
@@ -29,18 +29,16 @@ def bundled_image(relative_path):
 
 
 def block_image(settings, filename):
-    return bundled_image('block/' + settings.block_texture_set.lower() + '/' + filename)
+    return bundled_image('block/main/' + filename)
 
 
 def sun_image(settings):
     variant = settings.sun_texture_set
-    path = ('bb/sun.png' if variant == 'BB' else
-            'bb/celestial/sun.png' if variant == 'BB_CELESTIAL' else
-            'main/celestial/sun.png')
+    path = 'Bare Bones/sun.png' if variant == 'BARE_BONES' else 'main/celestial/sun.png'
     return settings.sun_image or bundled_image('environment/' + path)
 
 
 def moon_image(settings):
     phase = MOON_PHASES[int(settings.moon_phase)]
     return settings.moon_image or bundled_image(
-        'environment/' + settings.moon_texture_set.lower() + '/celestial/moon/' + phase + '.png')
+        'environment/' + ('Bare Bones' if settings.moon_texture_set == 'BARE_BONES' else 'main') + '/celestial/moon/' + phase + '.png')

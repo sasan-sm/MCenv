@@ -9,7 +9,8 @@ def section_fields(p, section):
     if section=='sky':
         if p.sky_mode=='CUSTOM':
             return ['sky_mode','background_image','background_type','background_stretch' if p.background_type=='IMAGE' else 'background_rotation','twilight']
-        return ['sky_mode','sun_texture_set','sun_image','sun_tilt','sun_scale','moon_texture_set','moon_image','moon_phase','moon_tilt','moon_scale','stars_resolution','stars_count','stars_size','stars_size_random','stars_strength','twilight']
+        return ['sky_mode','sun_texture_set','sun_image','sun_tilt','sun_scale','moon_texture_set','moon_image','moon_phase','moon_tilt','moon_scale','twilight']
+    if section=='stars': return ['stars_resolution','stars_count','stars_size','stars_size_random','stars_strength']
     if section=='cloud': return ['cloud_mode','cloud_image','cloud_speed','cloud_offset','cloud_height','cloud_size','cloud_blocks','cloud_thickness','cloud_coverage','cloud_seed']
     if section=='ground': return ['ground_follow_biome','ground_image']
     if section=='fog':
@@ -19,7 +20,7 @@ def section_fields(p, section):
 
 
 BIOME_FIELDS=['grass_color','foliage_color','dry_foliage_color','water_color','oak_color','spruce_color','birch_color','jungle_color','acacia_color','dark_oak_color','mangrove_color']
-SECTIONS=[('sun','Sunlight',None),('sky','Sky Background',None),('colors','Scene Colors',None),('cloud','Clouds','clouds'),('ground','Ground','ground'),('fog','Fog','fog')]
+SECTIONS=[('sun','Sunlight',None),('sky','Sky Background',None),('colors','Scene Colors',None),('cloud','Clouds','clouds'),('stars','Stars','stars'),('ground','Ground','ground'),('fog','Fog','fog')]
 
 
 def field(layout,p,key):
@@ -29,8 +30,8 @@ def field(layout,p,key):
         row=col.row(align=True); row.template_ID(p,key)
         op=row.operator('mcenv.load_image',text='',icon='FILE_FOLDER'); op.property_name=key
         if not getattr(p,key):
-            if key=='sun_image': col.label(text='Default: '+p.sun_texture_set.replace('_',' ')+' sun.png',icon='TEXTURE')
-            elif key=='moon_image': col.label(text='Default: '+p.moon_texture_set+' moon phase',icon='TEXTURE')
+            if key=='sun_image': col.label(text='Default: '+('Bare Bones' if p.sun_texture_set=='BARE_BONES' else 'Main')+' sun.png',icon='TEXTURE')
+            elif key=='moon_image': col.label(text='Default: '+('Bare Bones' if p.moon_texture_set=='BARE_BONES' else 'Main')+' moon phase',icon='TEXTURE')
             elif key=='ground_image': col.label(text='Default: main/grass_block_top.png',icon='TEXTURE')
     elif key in {'ground_follow_biome', 'twilight', 'biome_atmosphere'}:
         row=layout.row(align=True)
@@ -120,9 +121,6 @@ class MCENV_PT_environment(bpy.types.Panel):
         if not p.enabled:
             layout.label(text='Minecraft-inspired environment')
             layout.operator('mcenv.create',icon='WORLD')
-            from .material_tools import draw as draw_material_tools
-            draw_material_tools(layout, context)
-            animate_section(layout, context.scene)
             return
         err=engine._ERRORS.get(context.scene.as_pointer())
         if err:
@@ -143,8 +141,7 @@ class MCENV_PT_environment(bpy.types.Panel):
         if p.dimension=='END': box.prop(p,'end_texture_set')
         if p.biome=='CUSTOM': color_grid(box,p,BIOME_FIELDS)
         else: box.operator('mcenv.custom_biome',icon='COLOR')
-        box.prop(p,'biome_scope'); box.prop(p,'biome_texture_mode')
-        box.prop(p,'block_texture_set')
+        box.prop(p,'biome_scope')
         field(box,p,'grass_side_overlay')
         if not p.grass_side_overlay:
             box.label(text='Default: bundled grass_block_side_overlay.png',icon='TEXTURE')
@@ -158,12 +155,14 @@ class MCENV_PT_environment(bpy.types.Panel):
         box.label(text='Bound materials follow biome changes automatically.')
         box.label(text='OBJ / MCprep materials can be bound with Detect.')
         field(box,p,'biome_atmosphere')
+        section(layout,p,'shaders','Texture Shaders')
+        if p.fold_shaders:
+            from .material_tools import draw as draw_material_tools
+            draw_material_tools(layout, context)
         animate_section(layout,context.scene)
         section(layout,p,'wind','Wind','wind')
         section(layout,p,'tools','Blender tools')
         if p.fold_tools:
-            from .material_tools import draw as draw_material_tools
-            draw_material_tools(layout, context)
             from .wireframes import draw as draw_wireframes
             draw_wireframes(layout,context.scene)
             layout.operator('mcenv.bind_wind',icon='MOD_WAVE'); layout.operator('mcenv.remove_wind')
