@@ -42,6 +42,8 @@ class MCENV_WorldSettings(bpy.types.PropertyGroup):
     max_y: IntProperty(name='Max Y', default=96, min=-2048, max=2047)
     min_z: IntProperty(name='Min Z', default=0)
     max_z: IntProperty(name='Max Z', default=15)
+    surface_only: BoolProperty(name='Surface only (keep water + seabed)', default=False,
+        description='Import a thin terrain shell and structures above it; remove underground caves. Keep water and aquatic blocks down to the selected seabed. Not camera-dependent; choose a Min Y below the seabed')
     center: BoolProperty(name='Place selection near origin', default=True, description='Preserve Minecraft coordinates as custom properties, avoid floating-point precision loss')
     object_limit: IntProperty(name='Block object limit', default=10000, min=100, max=50000)
     face_limit: IntProperty(name='Face limit', default=500000, min=1000, max=2000000)
@@ -191,6 +193,11 @@ class ImportSession:
         self.origin = self.bounds[:3] if s.center else (0,0,0)
         self.mode, self.dimension = s.mode, s.dimension
         self.environment = s.environment
+        self.surface_only = s.surface_only
+        self.surface = None
+        self.surface_chunks = 0
+        self.surface_ready = not self.surface_only
+        self.skipped_blocks = 0
         self.object_limit, self.face_limit = s.object_limit, s.face_limit
         self.collection = bpy.data.collections.new('MCenv World · ' + str(self.reader.info.get('LevelName', self.path.name)))
         self.scene.collection.children.link(self.collection)
@@ -199,6 +206,7 @@ class ImportSession:
         self.collection['mcenv_origin_xyz'] = list(self.origin)
         self.collection['mcenv_bounds_xyz'] = list(self.bounds)
         self.collection['mcenv_geometry'] = self.mode
+        self.collection['mcenv_surface_only'] = self.surface_only
         self.collection['mcenv_client'] = resources
         self.collection['mcenv_texture_pack'] = s.texture_pack
         self.meshes, self.materials, self.images = [], [], []
@@ -215,6 +223,8 @@ class ImportSession:
         p = tuple(pos[i]+d[i] for i in range(3))
         if not all(self.bounds[i] <= p[i] <= self.bounds[i+3] for i in range(3)):
             return AIR  # Always cap the visible selection boundary.
+        if self.surface is not None and not self.surface.keeps(p):
+            return AIR
         return self.reader.block(*p)
 
     def material(self, texture, state, tint):
@@ -267,10 +277,31 @@ class ImportSession:
         return obj
 
     def run(self):
+        if self.surface_only:
+            from .surface_filter import SurfaceEnvelope, natural_terrain
+            self.surface = SurfaceEnvelope(self.bounds)
+            scanned = 0
+            for cx, cz in self.coords:
+                for pos, state in self.reader.blocks(cx, cz, self.bounds):
+                    fluid = self.resources.fluid_kind(state)
+                    self.surface.observe(pos, state, fluid=bool(fluid),
+                        opaque=not fluid and not natural_terrain(state[0]) and self.resources.opaque(state))
+                    scanned += 1
+                    if scanned % 128 == 0:
+                        yield
+                self.surface_chunks += 1
+                yield
+            self.surface.finalize()
+            self.surface_ready = True
         groups, group_keys = {}, {}
         for cx, cz in self.coords:
             records = []
             for pos, state in self.reader.blocks(cx, cz, self.bounds):
+                if self.surface is not None and not self.surface.keeps(pos):
+                    self.skipped_blocks += 1
+                    if self.skipped_blocks % 128 == 0:
+                        yield
+                    continue
                 self.blocks += 1
                 surfaces = self.resources.surfaces(state, lambda direction: self.neighbor(pos, direction),
                                                     cull_solid=self.mode != 'BLOCKS', position=pos)
@@ -354,7 +385,9 @@ class ImportSession:
                 bpy.ops.mcenv.create()
             self.scene.mc_env.dimension = self.dimension
         summary = '%d blocks, %d objects, %d mesh faces in %.1fs' % (self.blocks,self.objects,self.faces,time.monotonic()-self.started)
-        lines = [summary, 'Source: ' + str(self.path), 'Dimension: ' + self.dimension,
+        if self.surface_only:
+            summary += '; %d underground cells omitted' % self.skipped_blocks
+        lines = [summary, 'Surface only: ' + str(self.surface_only), 'Source: ' + str(self.path), 'Dimension: ' + self.dimension,
                  'Mode: ' + self.mode, 'Bounds: ' + str(self.bounds),
                  'Minecraft XYZ -> Blender X,-Z,Y; offset: ' + str(self.origin),
                  'Caveat: basic JSON block models only; not a complete Java renderer.',
@@ -418,7 +451,7 @@ class MCENV_OT_import_world(bpy.types.Operator):
         try:
             self.start(context)
             if not bpy.app.background and (self.interactive_import or getattr(self, '_interactive', False)):
-                context.window_manager.progress_begin(0, len(self._session.coords))
+                context.window_manager.progress_begin(0, len(self._session.coords) * (2 if self._session.surface_only else 1))
                 self._timer = context.window_manager.event_timer_add(.03, window=context.window)
                 context.window_manager.modal_handler_add(self)
                 return {'RUNNING_MODAL'}
@@ -459,8 +492,12 @@ class MCENV_OT_import_world(bpy.types.Operator):
             while time.monotonic() < until:
                 next(self._iterator)
             session = self._session
-            context.window_manager.progress_update(session.finished_chunks)
-            status = 'Importing %d/%d chunks · %d blocks · Esc to cancel' % (session.finished_chunks,len(session.coords),session.blocks)
+            if not session.surface_ready:
+                context.window_manager.progress_update(session.surface_chunks)
+                status = 'Analyzing surface %d/%d chunks · Esc to cancel' % (session.surface_chunks,len(session.coords))
+            else:
+                context.window_manager.progress_update(session.finished_chunks + (len(session.coords) if session.surface_only else 0))
+                status = 'Importing %d/%d chunks · %d blocks · Esc to cancel' % (session.finished_chunks,len(session.coords),session.blocks)
             session.scene.mcenv_world.status = status
             if context.area:
                 context.area.header_text_set(status)
@@ -704,6 +741,10 @@ class MCENV_PT_sidebar(bpy.types.Panel):
             layout.label(text='No JAR: magenta cube preview only.',icon='ERROR')
         layout.label(text='Use the matching local client JAR.',icon='INFO')
         layout.prop(s,'mode')
+        layout.prop(s,'surface_only')
+        if s.surface_only:
+            layout.label(text='Thin terrain shell; caves removed.', icon='INFO')
+            layout.label(text='Set Min Y below the seabed to keep it.')
         if s.mode == 'TYPES':
             layout.label(text='Same ID + texture set selects across chunks.', icon='INFO')
         layout.prop(s,'center')

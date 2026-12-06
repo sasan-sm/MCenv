@@ -820,6 +820,10 @@ class MCENV_PT_world_preview(bpy.types.Panel):
             layout.label(text='Alpha-safe textures use Material Preview.', icon='INFO')
         if not s.resources: layout.label(text='Final textures need a client JAR.',icon='ERROR')
         layout.prop(s,'mode'); layout.prop(s,'center')
+        layout.prop(s,'surface_only')
+        if s.surface_only:
+            layout.label(text='Surface shell + water + seabed; no caves.', icon='INFO')
+            layout.label(text='Set Min Y below the seabed.')
         if s.mode == 'BLOCKS': layout.prop(s,'object_limit')
         layout.prop(s,'face_limit'); layout.prop(s,'environment')
         action_button(layout,'IMPORT','Import selection into main scene','IMPORT')
