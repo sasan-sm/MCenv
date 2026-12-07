@@ -140,6 +140,16 @@ def layout_material_nodes(mat):
             y -= heights.get(node.type,280) + 100
 
 
+def composite_layer(nodes, links, base, layer, alpha, name='Grass overlay over dirt'):
+    """Shared native/external grass blend: tint only the overlay, retain dirt."""
+    mix = color_mix(nodes, name, blend='MIX')
+    factor, a, b, result = mix_sockets(mix)
+    links.new(alpha, factor)
+    links.new(base, a)
+    links.new(layer, b)
+    return result
+
+
 def prepare_material(owner, mat, texture, state, tint):
     """Rebuild only an MCenv-owned material, without modifying UVs or geometry."""
     mat.use_nodes = True
@@ -174,12 +184,7 @@ def prepare_material(owner, mat, texture, state, tint):
             color, alpha = layer, tex_alpha
         else:
             # The opaque dirt face remains visible through the grass overlay.
-            mix = color_mix(nodes, 'Grass overlay over dirt', blend='MIX')
-            factor, a, b, result = mix_sockets(mix)
-            links.new(tex_alpha, factor)
-            links.new(color, a)
-            links.new(layer, b)
-            color = result
+            color = composite_layer(nodes, links, color, layer, tex_alpha)
             # mix(base_alpha, 1, overlay_alpha) = a + b*(1-a).
             # One float mix replaces two Math nodes without changing coverage.
             coverage = nodes.new('ShaderNodeMix')

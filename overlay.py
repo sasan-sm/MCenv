@@ -86,6 +86,34 @@ def pixel_icon(shader, x, y, scale, moon=False):
                 rect(shader, x+(column-3.5)*unit, y+(2.5-row)*unit, unit, unit, MOON if moon else SUN)
 
 
+def dial_geometry(region, regions, mouse_x, mouse_y, ui_scale):
+    """Place the entire dial in unobscured WINDOW pixels (not under the N-panel).
+
+    Sidebar buttons report window coordinates. With Region Overlap enabled,
+    WINDOW still spans beneath UI/TOOLS, so its width alone is not usable space.
+    Include both captions and scale down for small/split editors.
+    """
+    left, bottom, right, top = 0., 0., float(region.width), float(region.height)
+    for other in regions:
+        if other.type not in {'UI', 'TOOLS'} or other.width <= 1 or other.height <= 1:
+            continue
+        x0, x1 = other.x-region.x, other.x-region.x+other.width
+        y0, y1 = other.y-region.y, other.y-region.y+other.height
+        if x1 <= left or x0 >= right or y1 <= bottom or y0 >= top:
+            continue
+        if x0 <= left + 1:
+            left = min(right, x1)
+        elif x1 >= right - 1:
+            right = max(left, x0)
+    width, height = max(1., right-left), max(1., top-bottom)
+    scale = min(max(.75, min(1.75, ui_scale)), width/280., height/340.)
+    radius = 104*scale
+    horizontal, below, above = 132*scale, 161*scale, 149*scale
+    cx = max(left+horizontal, min(mouse_x-region.x, right-horizontal))
+    cy = max(bottom+below, min(mouse_y-region.y, top-above))
+    return scale, radius, (cx, cy)
+
+
 def _space_class(area):
     return next((getattr(bpy.types, name, None) for kind,name in _SPACE_CLASSES if area.type == kind), None)
 
@@ -130,15 +158,9 @@ class DialMixin:
             return {'CANCELLED'}
         self.initial = getattr(self.scene.mc_env, self.property_name)
         self.moved = False; self.seen_press = False
-        self.scale = max(.75, min(1.75, context.preferences.system.ui_scale))
-        self.radius = min(104*self.scale, max(24, (self.region.width-44*self.scale)/2),
-                          max(24, (self.region.height-112*self.scale)/2))
-        margin = self.radius+19*self.scale
-        def clamp_center(value, extent, lower, upper):
-            return max(0, min(extent, extent/2 if lower > upper else min(max(value,lower),upper)))
-        self.center = (clamp_center(event.mouse_x-self.region.x, self.region.width, margin, self.region.width-margin),
-                       clamp_center(event.mouse_y-self.region.y, self.region.height, margin+34*self.scale,
-                                    self.region.height-margin-34*self.scale))
+        self.scale, self.radius, self.center = dial_geometry(
+            self.region, self.area.regions, event.mouse_x, event.mouse_y,
+            context.preferences.system.ui_scale)
         self.shader = gpu.shader.from_builtin('UNIFORM_COLOR')
         try:
             self.handle = self.space_cls.draw_handler_add(self.draw_dial, (), 'WINDOW', 'POST_PIXEL')

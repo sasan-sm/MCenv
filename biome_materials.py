@@ -3,12 +3,15 @@
 
 MCprep compatibility is based on its MCPREP_saturate/MCPREP_diffuse metadata
 and Add Color multiply stage (materials/generate.py). No MCprep installation
-is required to use this module. A bundled RGBA overlay handles grass sides.
+is required to use this module. Grass layers follow the active texture source.
 Nested shader groups and mixed texture atlases are intentionally not guessed:
 use separate, per-block materials with local 0..1 UVs.
 """
 import re
 import sys
+import hashlib
+from pathlib import Path
+from types import SimpleNamespace
 import bpy
 from .properties import linear
 from .assets import block_image
@@ -105,7 +108,14 @@ def classify(material):
     image_kinds = {classify_name(im.name) or classify_name(im.filepath) for im in images}
     image_kinds.discard(None)
     kind = classify_name(material.get('mcenv_source_name', material.name))
-    if len(images) > 1: return None
+    if len(images) > 1:
+        # MCprep may already composite the pack's dirt and grass overlay.
+        if image_kinds == {'GRASS_SIDE', 'GRASS'} and all(
+                classify_name(im.name) == 'GRASS_SIDE' or
+                normalized(im.name) in {'grass_block_side_overlay', 'grass_side_overlay'}
+                for im in images):
+            return 'GRASS_SIDE'
+        return None
     return next(iter(image_kinds), kind)
 
 
@@ -153,21 +163,68 @@ def tint_value(settings, n):
     return tuple(color[i]/max(.04, base[i]) for i in range(3))+(1,)
 
 
-def side_overlay_image(settings):
-    """Load once, pack the supplied default so saved blends are portable."""
-    if settings.grass_side_overlay:
-        image = settings.grass_side_overlay
-        return image if image.size[0] and image.channels == 4 else None
-    return block_image(settings, 'grass_block_side_overlay.png')
+def side_overlay_image(material, source):
+    """Resolve the companion from this side's pack, never from the sky preset.
+
+    Prefer images already in the graph, then sibling files/packed companions.
+    ZIP/JAR sources use the same resolver and packed loader as native imports.
+    The bundled vanilla layer is only a last resort for old texture-only OBJs.
+    """
+    names = {'grass_block_side_overlay', 'grass_side_overlay'}
+    for node in material.node_tree.nodes:
+        if (node.type == 'TEX_IMAGE' and node.image and
+                not node.get('mcenv_side_overlay') and
+                (normalized(node.image.name) in names or normalized(node.image.filepath) in names)):
+            return node.image
+    path = Path(bpy.path.abspath(source.image.filepath, library=source.image.library))
+    if source.image.filepath and not source.image.filepath.startswith('//MCenv_textures/'):
+        for name in ('grass_block_side_overlay.png', 'grass_side_overlay.png'):
+            sibling = path.with_name(name)
+            for image in bpy.data.images:
+                if (not image.get('mcenv_asset') and image.filepath and
+                        Path(bpy.path.abspath(image.filepath, library=image.library)) == sibling):
+                    return image
+            if sibling.is_file():
+                image = bpy.data.images.load(str(sibling), check_existing=True)
+                image.alpha_mode = 'STRAIGHT'
+                image.pack()
+                return image
+    scene = material.get('mcenv_shader_scene') or bpy.context.scene
+    world = scene.mcenv_world
+    chosen = world.texture_pack or world.resources
+    if chosen:
+        from .world_models import Resources, resource_path
+        from .world_materials import load_image
+        resources = None
+        try:
+            resources = Resources(bpy.path.abspath(chosen),
+                bpy.path.abspath(world.resources) if world.texture_pack and world.resources else '')
+            texture = 'minecraft:block/grass_block_side_overlay'
+            raw = resources.read(resource_path(texture, 'textures', '.png'))
+            if raw:
+                digest = hashlib.sha256(raw).hexdigest()
+                image = next((im for im in bpy.data.images
+                              if im.get('mcenv_overlay_digest') == digest), None)
+                if image is None:
+                    owner = SimpleNamespace(resources=resources, images=[], image_cache={}, missing_textures=set())
+                    image = load_image(owner, texture, raw)
+                    image['mcenv_overlay_digest'] = digest
+                return image
+        except (OSError, ValueError):
+            pass  # Stale optional import paths must not break existing OBJ shaders.
+        finally:
+            if resources is not None:
+                resources.close()
+    # Preserve an already resolved/packed layer if its files are no longer local.
+    for node in material.node_tree.nodes:
+        if node.get('mcenv_side_overlay') and node.image:
+            return node.image
+    return block_image(scene.mc_env, 'grass_block_side_overlay.png')
 
 
 def refresh(material, settings):
     if not material or not material.use_nodes: return
     for n in material.node_tree.nodes:
-        if n.get('mcenv_side_overlay'):
-            image = side_overlay_image(settings)
-            if image is not None and n.image != image:
-                n.image = image
         sockets = mix_sockets(n) if n.get('mcenv_tint') else None
         if sockets and n.get('mcenv_tint_mode') != 'MANUAL':
             value = tint_value(settings, n)
@@ -182,11 +239,9 @@ def prepare_side(material, settings):
     bump, roughness and other texture branches stay connected as before.
     """
     tree = material.node_tree
-    if material.get('mcenv_side_version') == 2 and any(
-            n.get('mcenv_side_overlay') for n in tree.nodes):
-        refresh(material, settings)
-        return True
-    images = diffuse_images(material)
+    images = [im for im in diffuse_images(material)
+              if normalized(im.name) not in {'grass_block_side_overlay', 'grass_side_overlay'}
+              and normalized(im.filepath) not in {'grass_block_side_overlay', 'grass_side_overlay'}]
     if len(images) != 1:
         return False
     sources = [n for n in tree.nodes if n.type == 'TEX_IMAGE'
@@ -195,6 +250,20 @@ def prepare_side(material, settings):
     if len(sources) != 1 or not images[0].size[0] or images[0].size[0] != images[0].size[1]:
         return False
     source = sources[0]
+    image = side_overlay_image(material, source)
+    if image is None or not image.size[0] or image.channels != 4:
+        return False
+    # Repair old bindings in place and re-resolve only on explicit Apply Biome.
+    # Ordinary biome/sky updates must never reset a swapped pack's images.
+    owned = next((n for n in tree.nodes if n.get('mcenv_side_overlay')), None)
+    if owned and material.get('mcenv_side_version'):
+        owned.image = image
+        for n in tree.nodes:
+            if n.get('mcenv_tint') == 'GRASS':
+                n['mcenv_baseline'] = image_baseline(image)[0]
+        material['mcenv_side_version'] = 3
+        refresh(material, settings)
+        return True
     if source.projection != 'FLAT':
         return False
     seen, destinations = set(), []
@@ -219,16 +288,16 @@ def prepare_side(material, settings):
             visit(socket)
     if not destinations:
         return False
-    image = side_overlay_image(settings)
-    if image is None or not image.size[0] or image.channels != 4:
-        return False
     # The entire dirt/grass composite must not receive MCprep's old multiplier.
     for node in tree.nodes:
         sockets = mix_sockets(node)
         if sockets and node.blend_type == 'MULTIPLY' and (
                 flag(node, 'MCPREP_saturate') or node.name == 'Add Color'):
             node.mute = True
-    overlay = tree.nodes.new('ShaderNodeTexImage')
+    overlay = next((n for n in tree.nodes if n.type == 'TEX_IMAGE' and n.image == image), None)
+    existing_overlay = overlay is not None
+    overlay = overlay or tree.nodes.new('ShaderNodeTexImage')
+    overlay_destinations = [edge.to_socket for edge in overlay.outputs['Color'].links]
     overlay.name = 'MCenv Grass Side Overlay'
     overlay.label = 'MCenv RGBA grass overlay (same UV as side)'
     overlay['mcenv_side_overlay'] = True
@@ -245,20 +314,21 @@ def prepare_side(material, settings):
     tint.label = 'MCenv grass tint (overlay only)'
     tint.blend_type = 'MULTIPLY'
     tint['mcenv_tint'] = 'GRASS'
-    tint['mcenv_baseline'] = (1., 1., 1.)
+    tint['mcenv_baseline'] = image_baseline(image)[0]
     tint.location = (source.location.x + 250, source.location.y - 320)
     tree.links.new(overlay.outputs['Color'], tint_a)
-    composite = tree.nodes.new('ShaderNodeMixRGB')
-    composite.name = 'MCenv Side Alpha Composite'
-    composite.label = 'MCenv tinted grass over original dirt'
-    composite.blend_type = 'MIX'
-    composite.location = (source.location.x + 480, source.location.y)
-    tree.links.new(overlay.outputs['Alpha'], composite.inputs[0])
-    tree.links.new(source.outputs['Color'], composite.inputs[1])
-    tree.links.new(tint_out, composite.inputs[2])
-    for destination in destinations:
-        tree.links.new(composite.outputs[0], destination)
-    material['mcenv_side_version'] = 2
+    if existing_overlay:
+        # Reuse MCprep's composite and alpha wiring, tint its overlay only.
+        for destination in overlay_destinations:
+            tree.links.new(tint_out, destination)
+    else:
+        from .world_materials import composite_layer
+        result = composite_layer(tree.nodes, tree.links, source.outputs['Color'],
+                                 tint_out, overlay.outputs['Alpha'], 'MCenv Side Alpha Composite')
+        result.node.location = (source.location.x + 480, source.location.y)
+        for destination in destinations:
+            tree.links.new(result, destination)
+    material['mcenv_side_version'] = 3
     refresh(material, settings)
     return True
 
@@ -340,6 +410,8 @@ def bind(scene, objects):
     objects even when both objects use the very same Mesh datablock.
     """
     from .engine import owner
+    from .world_import import sync_native_tints
+    sync_native_tints(scene)
     settings = scene.mc_env
     token = owner(scene)
     cache = {}
@@ -363,7 +435,9 @@ def bind(scene, objects):
             # Native imports have their own shared, scene-driven tint stage.
             # Do not stack an OBJ/MCprep correction over that stage.
             if old.get('mcenv_native'):
-                counts['skipped'] += 1
+                # Already uses native pack layers/drivers: update scene colors,
+                # never rebuild it with an external/vanilla overlay.
+                counts['slots'] += 1
                 continue
             pointer=old.as_pointer()
             if pointer not in classified: classified[pointer]=classify(old)
@@ -375,7 +449,7 @@ def bind(scene, objects):
             if record and old == record.bound and old.get('mcenv_biome_owner') == token:
                 # Re-running MCprep Prep Materials may replace this copy's nodes.
                 if (old.get('mcenv_kind') == kind
-                        and (kind != 'GRASS_SIDE' or old.get('mcenv_side_version') == 2)):
+                        and (kind != 'GRASS_SIDE' or old.get('mcenv_side_version'))):
                     if prepare(old, settings, kind):
                         counts['slots'] += 1
                     else: counts['unsupported'] += 1
@@ -392,6 +466,7 @@ def bind(scene, objects):
                 mat['mcenv_biome_owner'] = token
                 mat['mcenv_source_name'] = base.get('mcenv_source_name', base.name)
                 mat['mcenv_kind'] = kind
+                mat['mcenv_shader_scene'] = scene
                 if not prepare(mat, settings, kind):
                     bpy.data.materials.remove(mat)
                     counts['unsupported'] += 1; continue

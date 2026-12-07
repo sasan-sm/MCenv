@@ -260,7 +260,6 @@ class MCENV_Settings(bpy.types.PropertyGroup):
     biome_scope: EnumProperty(name='Apply to', items=[('SCENE','Entire imported scene','All editable meshes in this scene'),('SELECTED','Selected objects','Only selected editable meshes')], default='SCENE')
     sun_texture_set: EnumProperty(name='Sun textures', items=TEXTURE_SETS, default='MAIN', update=update)
     moon_texture_set: EnumProperty(name='Moon textures', items=TEXTURE_SETS, default='MAIN', update=update)
-    grass_side_overlay: PointerProperty(name='Grass side overlay', type=bpy.types.Image, description='Optional RGBA grass_block_side_overlay.png; empty uses the bundled default. Uses the side diffuse UVs, not a normal map', update=update)
     biome_atmosphere: BoolProperty(name='Biome sky color', description='Use temperature-based Overworld sky color without overwriting manual day/night colors; Nether and End always use their dimension atmosphere', default=False, update=update)
     enabled: BoolProperty(default=False)
     owner_id: StringProperty(options={'HIDDEN'})
