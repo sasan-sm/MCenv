@@ -42,8 +42,8 @@ class MCENV_WorldSettings(bpy.types.PropertyGroup):
     max_y: IntProperty(name='Max Y', default=96, min=-2048, max=2047)
     min_z: IntProperty(name='Min Z', default=0)
     max_z: IntProperty(name='Max Z', default=15)
-    surface_only: BoolProperty(name='Surface only (keep water + seabed)', default=False,
-        description='Import a thin terrain shell and structures above it; remove underground caves. Keep water and aquatic blocks down to the selected seabed. Not camera-dependent; choose a Min Y below the seabed')
+    surface_only: BoolProperty(name='Surface only (keep open caves + water)', default=False,
+        description='Keep a one-block shell around surface-connected air and water, including open caves and seabeds. Remove sealed underground cavities and deep selection cut walls. Set Min Y below the cave floor or seabed')
     center: BoolProperty(name='Place selection near origin', default=True, description='Preserve Minecraft coordinates as custom properties, avoid floating-point precision loss')
     object_limit: IntProperty(name='Block object limit', default=10000, min=100, max=50000)
     face_limit: IntProperty(name='Face limit', default=500000, min=1000, max=2000000)
@@ -172,6 +172,42 @@ def make_report(title, lines):
     return text
 
 
+def world_root(scene):
+    """Scene-local common parent for direct-world and OBJ imports."""
+    root = next((col for col in scene.collection.children
+        if col.get('mcenv_world_root') and not col.library), None)
+    created = root is None
+    if created:
+        root = bpy.data.collections.new('MCenv World')
+        root['mcenv_world_root'] = True
+        scene.collection.children.link(root)
+    return root, created
+
+
+def select_import(context, root, collection):
+    """Run after environment creation; independent of editor-local selection."""
+    layer = context.view_layer
+    layer.update()
+    for branch in layer.layer_collection.children:
+        if branch.collection == root:
+            branch.exclude = False
+            branch.hide_viewport = False
+            root.hide_viewport = False
+            root.hide_select = False
+            layer.update()
+            for child in branch.children:
+                if child.collection == collection:
+                    layer.active_layer_collection = child
+            break
+    for obj in layer.objects:
+        obj.select_set(False, view_layer=layer)
+    imported = list(collection.objects)
+    for obj in imported:
+        obj.select_set(True, view_layer=layer)
+    if imported:
+        layer.objects.active = imported[0]
+
+
 class ImportSession:
     def __init__(self, context):
         self.scene = context.scene
@@ -199,8 +235,9 @@ class ImportSession:
         self.surface_ready = not self.surface_only
         self.skipped_blocks = 0
         self.object_limit, self.face_limit = s.object_limit, s.face_limit
-        self.collection = bpy.data.collections.new('MCenv World · ' + str(self.reader.info.get('LevelName', self.path.name)))
-        self.scene.collection.children.link(self.collection)
+        self.root_collection, self.created_root = world_root(self.scene)
+        self.collection = bpy.data.collections.new(str(self.reader.info.get('LevelName') or self.path.name))
+        self.root_collection.children.link(self.collection)
         self.collection['mcenv_source'] = str(self.path)
         self.collection['mcenv_dimension'] = s.dimension
         self.collection['mcenv_origin_xyz'] = list(self.origin)
@@ -291,7 +328,7 @@ class ImportSession:
                         yield
                 self.surface_chunks += 1
                 yield
-            self.surface.finalize()
+            yield from self.surface.finalize_steps()
             self.surface_ready = True
         groups, group_keys = {}, {}
         for cx, cz in self.coords:
@@ -374,6 +411,8 @@ class ImportSession:
             for obj in list(self.collection.objects):
                 bpy.data.objects.remove(obj, do_unlink=True)
             bpy.data.collections.remove(self.collection)
+            if self.created_root and not self.root_collection.children and not self.root_collection.objects:
+                bpy.data.collections.remove(self.root_collection)
             for collection, values in ((bpy.data.meshes,self.meshes),(bpy.data.materials,self.materials),(bpy.data.images,self.images)):
                 for value in values:
                     if value.users == 0:
@@ -384,6 +423,8 @@ class ImportSession:
             if not self.scene.mc_env.enabled:
                 bpy.ops.mcenv.create()
             self.scene.mc_env.dimension = self.dimension
+        # Environment creation can change selection, so apply this last.
+        select_import(context, self.root_collection, self.collection)
         summary = '%d blocks, %d objects, %d mesh faces in %.1fs' % (self.blocks,self.objects,self.faces,time.monotonic()-self.started)
         if self.surface_only:
             summary += '; %d underground cells omitted' % self.skipped_blocks
@@ -655,7 +696,8 @@ class MCENV_OT_import_world_obj(bpy.types.Operator, ImportHelper):
 
     def execute(self, context):
         before = set(bpy.data.objects)
-        collection = None
+        collection = root = None
+        created_root = False
         try:
             if not Path(self.filepath).is_file():
                 raise WorldError('OBJ file not found')
@@ -665,8 +707,9 @@ class MCENV_OT_import_world_obj(bpy.types.Operator, ImportHelper):
             objects = set(bpy.data.objects) - before
             if not objects:
                 raise WorldError('OBJ contains no objects')
-            collection = bpy.data.collections.new('MCenv OBJ · ' + Path(self.filepath).stem)
-            context.scene.collection.children.link(collection)
+            root, created_root = world_root(context.scene)
+            collection = bpy.data.collections.new(Path(self.filepath).stem)
+            root.children.link(collection)
             collection['mcenv_source'] = self.filepath
             for obj in objects:
                 for owner in list(obj.users_collection):
@@ -690,6 +733,7 @@ class MCENV_OT_import_world_obj(bpy.types.Operator, ImportHelper):
                 'UVs, MTL and material assignments are handled by Blender native OBJ importer.',
                 'No per-block reconstruction or automatic MCprep material preparation.',
                 'Missing images: ' + str(len(missing))] + missing)
+            select_import(context, root, collection)
             self.report({'WARNING'} if missing else {'INFO'}, '%d objects imported. See MCenv Import Report.' % len(objects))
             return {'FINISHED'}
         except Exception as exc:
@@ -697,6 +741,8 @@ class MCENV_OT_import_world_obj(bpy.types.Operator, ImportHelper):
                 bpy.data.objects.remove(obj, do_unlink=True)
             if collection:
                 bpy.data.collections.remove(collection)
+            if created_root and root and not root.children and not root.objects:
+                bpy.data.collections.remove(root)
             self.report({'ERROR'}, str(exc))
             return {'CANCELLED'}
 
@@ -743,8 +789,8 @@ class MCENV_PT_sidebar(bpy.types.Panel):
         layout.prop(s,'mode')
         layout.prop(s,'surface_only')
         if s.surface_only:
-            layout.label(text='Thin terrain shell; caves removed.', icon='INFO')
-            layout.label(text='Set Min Y below the seabed to keep it.')
+            layout.label(text='One-block shell; open caves and water kept.', icon='INFO')
+            layout.label(text='Set Min Y below cave floors / seabed.')
         if s.mode == 'TYPES':
             layout.label(text='Same ID + texture set selects across chunks.', icon='INFO')
         layout.prop(s,'center')

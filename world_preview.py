@@ -822,8 +822,8 @@ class MCENV_PT_world_preview(bpy.types.Panel):
         layout.prop(s,'mode'); layout.prop(s,'center')
         layout.prop(s,'surface_only')
         if s.surface_only:
-            layout.label(text='Surface shell + water + seabed; no caves.', icon='INFO')
-            layout.label(text='Set Min Y below the seabed.')
+            layout.label(text='One-block shell; open caves and water kept.', icon='INFO')
+            layout.label(text='Set Min Y below cave floors / seabed.')
         if s.mode == 'BLOCKS': layout.prop(s,'object_limit')
         layout.prop(s,'face_limit'); layout.prop(s,'environment')
         action_button(layout,'IMPORT','Import selection into main scene','IMPORT')

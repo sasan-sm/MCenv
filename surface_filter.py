@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Blender-independent, bounded-memory exterior terrain envelope.
+"""Extend the land envelope with a shell around surface-connected voids.
 
-This is a terrain simplifier, not camera/ray-based visibility or a cave flood
-fill: openings must not make an entire underground tunnel visible again.
-Natural terrain establishes the floor; structures/plants above it survive.
-Water, aquatic plants and waterlogged cells cannot establish a land floor.
+Flood through air, water and non-solid decoration, never from cut side/bottom
+boundaries. Thus open caves survive, sealed caves and deep cut walls do not.
+The previous terrain/above-ground structure envelope is retained as well.
+Byte masks and integer arrays bound auxiliary memory by selection volume.
 """
+from array import array
 from functools import lru_cache
 
 
@@ -28,40 +29,107 @@ def natural_terrain(identifier):
 
 
 class SurfaceEnvelope:
-    """One top terrain cell plus a one-cell horizontal skin on real cliffs.
+    """Observe selected blocks, finalize, then query retained cells.
 
-    Observe all selected cells first, then finalize before testing membership.
-    Only column heights are stored, never a second copy of the selected world.
-    Missing/out-of-selection columns do not turn the rectangular selection
-    boundary into the deep solid cut wall that this option is meant to remove.
+    0 = unvisited permeable cell, 1 = solid, 2 = connected permeable cell,
+    3 = solid shell. Shell cells NEVER propagate the flood into solid terrain.
+    Every six-face neighbor of connected space is kept, exactly one block deep.
+    Topmost solids are also kept when Max Y clips the terrain itself.
     """
     def __init__(self, bounds):
         self.bounds = bounds
-        self.floors = {}
-        self.fallback = {}
-        self.cutoffs = {}
+        self.nx, self.ny, self.nz = (bounds[i+3]-bounds[i]+1 for i in range(3))
+        if min(self.nx, self.ny, self.nz) <= 0:
+            raise ValueError('Invalid surface bounds')
+        self.plane = self.nx * self.nz
+        self.cells = bytearray(self.plane * self.ny)
+        self.empty_height = bounds[1]-1
+        self.floors = array('i', [self.empty_height]) * self.plane
+        self.fallback = array('i', [self.empty_height]) * self.plane
+        self.cutoffs = None
+
+    def index(self, position):
+        x, y, z = (position[i]-self.bounds[i] for i in range(3))
+        if not (0 <= x < self.nx and 0 <= y < self.ny and 0 <= z < self.nz):
+            return None
+        return y*self.plane + z*self.nx + x
 
     def observe(self, position, state, fluid=False, opaque=False):
-        if fluid:
-            return
-        x, y, z = position
-        column = (x, z)
-        if natural_terrain(state[0]):
-            self.floors[column] = max(y, self.floors.get(column, y))
-        elif opaque:
-            self.fallback[column] = max(y, self.fallback.get(column, y))
+        index = self.index(position)
+        if index is not None:
+            natural = natural_terrain(state[0])
+            self.cells[index] = int(not fluid and (opaque or natural))
+            if not fluid:
+                column = index % self.plane
+                heights = self.floors if natural else self.fallback if opaque else None
+                if heights is not None:
+                    heights[column] = max(heights[column], position[1])
+
+    def finalize_steps(self, budget=8192):
+        """Yield regularly so interactive import can redraw and cancel."""
+        cells, plane, nx = self.cells, self.plane, self.nx
+        size = len(cells)
+        # Retain the previous land envelope too: trees/structures above the
+        # natural floor and the foot of a real cliff must not regress in 2.2.
+        heights = self.floors
+        for column in range(plane):
+            if heights[column] == self.empty_height:
+                heights[column] = self.fallback[column]
+            if (column+1) % budget == 0:
+                yield
+        self.cutoffs = array('i', [self.bounds[1]]) * plane
+        for column, height in enumerate(heights):
+            if height != self.empty_height:
+                x, z = column % nx, column // nx
+                neighbors = []
+                if x: neighbors.append(column-1)
+                if x+1 < nx: neighbors.append(column+1)
+                if z: neighbors.append(column-nx)
+                if z+1 < self.nz: neighbors.append(column+nx)
+                self.cutoffs[column] = min([height] + [heights[n] for n in neighbors
+                    if heights[n] != self.empty_height])
+            if (column+1) % budget == 0:
+                yield
+        self.floors = self.fallback = None
+        del heights
+        stack = array('I')
+        top = size-plane
+        for index in range(top, size):
+            if cells[index] == 1:
+                cells[index] = 3
+            else:
+                cells[index] = 2
+                stack.append(index)
+            if (index-top+1) % budget == 0:
+                yield
+        processed = 0
+        while stack:
+            index = stack.pop()
+            x = index % nx
+            z = (index % plane) // nx
+            neighbors = []
+            if x: neighbors.append(index-1)
+            if x+1 < nx: neighbors.append(index+1)
+            if z: neighbors.append(index-nx)
+            if z+1 < self.nz: neighbors.append(index+nx)
+            if index >= plane: neighbors.append(index-plane)
+            if index+plane < size: neighbors.append(index+plane)
+            for neighbor in neighbors:
+                value = cells[neighbor]
+                if value == 1:
+                    cells[neighbor] = 3
+                elif value == 0:
+                    cells[neighbor] = 2
+                    stack.append(neighbor)
+            processed += 1
+            if processed % budget == 0:
+                yield
 
     def finalize(self):
-        heights = dict(self.fallback)
-        heights.update(self.floors)
-        for (x, z), height in heights.items():
-            self.cutoffs[x, z] = min(height, *(heights.get((x+dx, z+dz), height)
-                                              for dx, dz in ((1,0),(-1,0),(0,1),(0,-1))))
-        self.fallback.clear()
-        self.floors.clear()
+        for _ in self.finalize_steps():
+            pass
 
     def keeps(self, position):
-        x, y, z = position
-        # A column consisting only of plants/fluids has no land floor: retain
-        # all of it down to the explicitly selected Min Y, never truncate water.
-        return y >= self.cutoffs.get((x, z), self.bounds[1])
+        index = self.index(position)
+        return index is not None and (self.cells[index] >= 2 or
+            (self.cutoffs is not None and position[1] >= self.cutoffs[index % self.plane]))
