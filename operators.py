@@ -161,7 +161,10 @@ class MCENV_OT_unwind(bpy.types.Operator):
 
 
 def biome_objects(context):
-    return list(context.selected_objects if context.scene.mc_env.biome_scope == 'SELECTED' else context.scene.objects)
+    if context.scene.mc_env.biome_scope == 'SELECTED':
+        from .material_tools import selected_meshes
+        return selected_meshes(context)
+    return list(context.scene.objects)
 
 
 class MCENV_OT_detect_biome(bpy.types.Operator):

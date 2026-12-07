@@ -33,7 +33,8 @@ def field(layout,p,key):
             if key=='sun_image': col.label(text='Default: '+('Bare Bones' if p.sun_texture_set=='BARE_BONES' else 'Main')+' sun.png',icon='TEXTURE')
             elif key=='moon_image': col.label(text='Default: '+('Bare Bones' if p.moon_texture_set=='BARE_BONES' else 'Main')+' moon phase',icon='TEXTURE')
             elif key=='ground_image': col.label(text='Default: main/grass_block_top.png',icon='TEXTURE')
-    elif key in {'ground_follow_biome', 'twilight', 'biome_atmosphere'}:
+    elif key in {'ground_follow_biome', 'twilight', 'biome_atmosphere',
+                 'fog_sky', 'fog_custom', 'fog_custom_object'}:
         row=layout.row(align=True)
         row.use_property_split=False
         row.alignment='LEFT'

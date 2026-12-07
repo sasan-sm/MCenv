@@ -54,7 +54,7 @@ def material(name='oak_leaves', tint=True, texture='minecraft:block/oak_leaves')
 
 
 mat = material()
-check(addon.bl_info['version'] == (1,0,8), 'Version 2.1.0 registered on ' + bpy.app.version_string)
+check(addon.bl_info['version'] == (1,0,8), 'Version 2.2.0 registered on ' + bpy.app.version_string)
 check(len(mat.node_tree.nodes)==4, 'Reference four-node grayscale tint shader')
 check(len(mat.node_tree.animation_data.drivers)==3, 'Native biome drivers retained')
 # Exact supplied crash path: graph order means a removed finish wrapper is
@@ -187,10 +187,10 @@ for frame in (1,2,3):
 check(colors[0][0] > colors[2][0]+.2 and colors[2][1] > colors[2][0]+.2, 'Actual frame renders switch from yellow frame 3 to green frame 1')
 check(colors[2][0] < colors[1][0] < colors[0][0], 'Rendered intermediate tick visibly interpolates color')
 for im in (base, colored, atlas, static_atlas): im.pack()
-bpy.ops.wm.save_as_mainfile(filepath=str(artifacts/'MCenv-2.1.0-test.blend'))
+bpy.ops.wm.save_as_mainfile(filepath=str(artifacts/'MCenv-2.2.0-test.blend'))
 # Remove every group name from runtime cache, then let load handlers rebuild it.
 animation._GROUPS.clear()
-bpy.ops.wm.open_mainfile(filepath=str(artifacts/'MCenv-2.1.0-test.blend'))
+bpy.ops.wm.open_mainfile(filepath=str(artifacts/'MCenv-2.2.0-test.blend'))
 scene=bpy.context.scene
 check(bool(animation._GROUPS), 'Animation registry rebuilt on .blend load')
 scene.render.fps=20; scene.frame_set(3)

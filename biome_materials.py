@@ -281,18 +281,25 @@ def prepare(material, settings, kind):
             if source: tree.links.new(source,destination)
             else: destination.default_value=sockets[1].default_value[:]
         tree.nodes.remove(n)
+    images = diffuse_images(material)
+    image = images[0] if len(images) == 1 else None
+    # Apply Biome is explicit: baked/colored textures must not silently bypass
+    # the biome stage. Remove their baked chromaticity, not their brightness.
+    baseline, _ = image_baseline(image)
     existing = [n for n in tree.nodes if n.get('mcenv_tint')]
     if existing:
-        for n in existing: n['mcenv_tint'] = kind
+        for n in existing:
+            n['mcenv_tint'] = kind
+            n['mcenv_baseline'] = baseline
+            if n.get('mcenv_tint_mode') != 'MANUAL':
+                n['mcenv_tint_mode'] = 'ENABLE'
+                n.mute = False
         refresh(material, settings)
         return True
     targets = [surface_color(n) for n in tree.nodes if surface_color(n) is not None
                and any(out.is_linked for out in n.outputs)]
     if not targets: return False
-    images = diffuse_images(material)
-    image = images[0] if len(images) == 1 else None
-    baseline, _ = image_baseline(image, kind not in {'WATER','DRY_FOLIAGE'})
-    # Replace MCprep's active grayscale tint in place. This preserves its
+    # Replace MCprep's existing tint in place, even when originally muted. This preserves its
     # animation, alpha, normals, roughness and every downstream shader branch.
     stages = [n for n in tree.nodes if mix_sockets(n) and
               (flag(n, 'MCPREP_saturate') or n.name == 'Add Color') and
@@ -301,11 +308,10 @@ def prepare(material, settings, kind):
     if stages:
         for n in stages:
             n['mcenv_tint'] = kind
-            n['mcenv_baseline'] = (1., 1., 1.)
-            from .shaders import is_grayscale
-            n['mcenv_tint_auto'] = is_grayscale(image) if image else not n.mute
-            if n.get('mcenv_tint_mode', 'AUTO') == 'AUTO':
-                n.mute = not n['mcenv_tint_auto']
+            n['mcenv_baseline'] = baseline
+            if n.get('mcenv_tint_mode') != 'MANUAL':
+                n['mcenv_tint_mode'] = 'ENABLE'
+                n.mute = False
             mix_sockets(n)[0].default_value = 1
             n.label = 'MCenv biome / MCprep Add Color'
         refresh(material, settings)
