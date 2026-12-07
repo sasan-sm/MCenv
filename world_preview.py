@@ -821,6 +821,9 @@ class MCENV_PT_world_preview(bpy.types.Panel):
         if not s.resources: layout.label(text='Final textures need a client JAR.',icon='ERROR')
         layout.prop(s,'mode'); layout.prop(s,'center')
         layout.prop(s,'surface_only')
+        row = layout.row()
+        row.enabled = s.surface_only
+        row.prop(s,'visible_faces_only')
         if s.surface_only:
             layout.label(text='One-block shell; open caves and water kept.', icon='INFO')
             layout.label(text='Set Min Y below cave floors / seabed.')

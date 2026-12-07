@@ -142,6 +142,39 @@ class SurfaceTests(unittest.TestCase):
         self.assertGreater(len(list(e.finalize_steps(budget=64))), 30)
         self.assertTrue(e.keeps((8,0,8)))
 
+    def test_visible_faces_flat_land_has_no_underside_or_cut_sides(self):
+        e = self.envelope(solid_world())
+        self.assertTrue(e.exposes_face((4,7,4), (0,1,0)))
+        self.assertFalse(e.exposes_face((4,7,4), (0,-1,0)))
+        self.assertFalse(e.exposes_face((0,7,4), (-1,0,0)))
+        self.assertFalse(e.exposes_face((4,0,4), (0,-1,0)))
+
+    def test_visible_faces_tunnel_keeps_inward_floor_ceiling_and_walls(self):
+        blocks = solid_world()
+        for y in range(3,8): blocks.pop((2,y,4))
+        for x in range(2,7): blocks.pop((x,3,4), None)
+        e = self.envelope(blocks)
+        for pos, direction in (((4,2,4),(0,1,0)), ((4,4,4),(0,-1,0)),
+                               ((4,3,3),(0,0,1)), ((4,3,5),(0,0,-1))):
+            self.assertTrue(e.exposes_face(pos, direction), (pos, direction))
+            self.assertFalse(e.exposes_face(pos, tuple(-v for v in direction)))
+
+    def test_visible_cliff_and_waterbed_are_preserved(self):
+        blocks = {(x,y,z):'stone' for x in range(9) for z in range(9)
+                  for y in range(3 if x < 3 else 8)}
+        e = self.envelope(blocks)
+        self.assertTrue(e.exposes_face((3,5,4), (-1,0,0)))
+        self.assertFalse(e.exposes_face((3,5,4), (1,0,0)))
+        water = solid_world()
+        for y in range(3,8): water[4,y,4] = 'water'
+        e = self.envelope(water)
+        self.assertTrue(e.exposes_face((4,2,4), (0,1,0)))
+        self.assertFalse(e.exposes_face((4,2,4), (0,-1,0)))
+
+    def test_visible_top_clip_and_single_cell(self):
+        e = self.envelope({(0,0,0):'stone'}, (0,0,0,0,0,0))
+        self.assertEqual([d for d in DIRECTIONS if e.exposes_face((0,0,0),d)], [(0,1,0)])
+
     def test_randomized_against_simple_reference_flood(self):
         rng = random.Random(220)
         all_cells = {(x,y,z) for x in range(6) for y in range(6) for z in range(6)}

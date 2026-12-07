@@ -44,6 +44,8 @@ class MCENV_WorldSettings(bpy.types.PropertyGroup):
     max_z: IntProperty(name='Max Z', default=15)
     surface_only: BoolProperty(name='Surface only (keep open caves + water)', default=False,
         description='Keep a one-block shell around surface-connected air and water, including open caves and seabeds. Remove sealed underground cavities and deep selection cut walls. Set Min Y below the cave floor or seabed')
+    visible_faces_only: BoolProperty(name='Visible faces only', default=False,
+        description='Requires Surface only. Remove the back/underside of the terrain shell and side/bottom selection caps; preserve faces bordering open caves and water. Not camera-dependent; independent blocks will no longer be complete movable cubes')
     center: BoolProperty(name='Place selection near origin', default=True, description='Preserve Minecraft coordinates as custom properties, avoid floating-point precision loss')
     object_limit: IntProperty(name='Block object limit', default=10000, min=100, max=50000)
     face_limit: IntProperty(name='Face limit', default=500000, min=1000, max=2000000)
@@ -230,6 +232,7 @@ class ImportSession:
         self.mode, self.dimension = s.mode, s.dimension
         self.environment = s.environment
         self.surface_only = s.surface_only
+        self.visible_faces_only = s.surface_only and s.visible_faces_only
         self.surface = None
         self.surface_chunks = 0
         self.surface_ready = not self.surface_only
@@ -244,6 +247,7 @@ class ImportSession:
         self.collection['mcenv_bounds_xyz'] = list(self.bounds)
         self.collection['mcenv_geometry'] = self.mode
         self.collection['mcenv_surface_only'] = self.surface_only
+        self.collection['mcenv_visible_faces_only'] = self.visible_faces_only
         self.collection['mcenv_client'] = resources
         self.collection['mcenv_texture_pack'] = s.texture_pack
         self.meshes, self.materials, self.images = [], [], []
@@ -260,9 +264,26 @@ class ImportSession:
         p = tuple(pos[i]+d[i] for i in range(3))
         if not all(self.bounds[i] <= p[i] <= self.bounds[i+3] for i in range(3)):
             return AIR  # Always cap the visible selection boundary.
-        if self.surface is not None and not self.surface.keeps(p):
+        if self.surface is not None and not self.visible_faces_only and not self.surface.keeps(p):
             return AIR
         return self.reader.block(*p)
+
+    def visible_surfaces(self, pos, state):
+        surfaces = self.resources.surfaces(state, lambda direction: self.neighbor(pos, direction),
+            cull_solid=self.mode != 'BLOCKS' or self.visible_faces_only, position=pos)
+        for component, face in surfaces:
+            if self.visible_faces_only and self.surface is not None:
+                direction = face[3]
+                if not direction:
+                    # Conservative fallback for models omitting cullface: only
+                    # exact outward unit-boundary planes can be flood-filtered.
+                    from .world_models import FACE_VERTICES
+                    points = {tuple(round(v, 6) for v in p) for p in face[0]}
+                    direction = next((d for d, vertices in FACE_VERTICES.items()
+                                      if points == set(vertices)), None)
+                if direction and not self.surface.exposes_face(pos, DIRECTIONS[direction]):
+                    continue
+            yield component, face
 
     def material(self, texture, state, tint):
         # Untinted stone can share across states; fallback colors remain identifiable.
@@ -340,8 +361,7 @@ class ImportSession:
                         yield
                     continue
                 self.blocks += 1
-                surfaces = self.resources.surfaces(state, lambda direction: self.neighbor(pos, direction),
-                                                    cull_solid=self.mode != 'BLOCKS', position=pos)
+                surfaces = self.visible_surfaces(pos, state)
                 if self.mode == 'BLOCKS':
                     components = {}
                     for component, face in surfaces:
@@ -428,7 +448,9 @@ class ImportSession:
         summary = '%d blocks, %d objects, %d mesh faces in %.1fs' % (self.blocks,self.objects,self.faces,time.monotonic()-self.started)
         if self.surface_only:
             summary += '; %d underground cells omitted' % self.skipped_blocks
-        lines = [summary, 'Surface only: ' + str(self.surface_only), 'Source: ' + str(self.path), 'Dimension: ' + self.dimension,
+        lines = [summary, 'Surface only: ' + str(self.surface_only),
+                 'Visible faces only: ' + str(self.visible_faces_only),
+                 'Source: ' + str(self.path), 'Dimension: ' + self.dimension,
                  'Mode: ' + self.mode, 'Bounds: ' + str(self.bounds),
                  'Minecraft XYZ -> Blender X,-Z,Y; offset: ' + str(self.origin),
                  'Caveat: basic JSON block models only; not a complete Java renderer.',
@@ -788,6 +810,9 @@ class MCENV_PT_sidebar(bpy.types.Panel):
         layout.label(text='Use the matching local client JAR.',icon='INFO')
         layout.prop(s,'mode')
         layout.prop(s,'surface_only')
+        row = layout.row()
+        row.enabled = s.surface_only
+        row.prop(s,'visible_faces_only')
         if s.surface_only:
             layout.label(text='One-block shell; open caves and water kept.', icon='INFO')
             layout.label(text='Set Min Y below cave floors / seabed.')

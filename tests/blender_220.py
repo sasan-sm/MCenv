@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import importlib.util
 import sys
 import tempfile
+import zipfile
 import bpy
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -35,8 +36,9 @@ def close(a, b):
     return all(abs(x-y) < 1e-5 for x,y in zip(a,b))
 
 
-check(addon.bl_info['version'] == (1,0,8), 'Addon version is 2.2.0')
+check(addon.bl_info['version'] == (1,0,8), 'Addon version is 2.2.1')
 check('version = "1.0.8"' in (ROOT/'blender_manifest.toml').read_text(), 'Extension manifest matches')
+check('grass_side_overlay' not in p.bl_rna.properties, 'Manual overlay property removed')
 p.biome_scope = 'SELECTED'
 p.biome = 'CUSTOM'
 p.grass_color = (.18,.45,.11)
@@ -122,6 +124,92 @@ for name, color, legacy in [('grass_block_top',(.2,.65,.08,1),True),
               name+' exact original restored from Properties')
 
 
+# A swapped texture pack must supply its own overlay, including after binding.
+with tempfile.TemporaryDirectory(prefix='mcenv_side_') as folder:
+    root = Path(folder)
+    def pack_images(name, color):
+        directory = root/name
+        directory.mkdir()
+        images = []
+        for texture, pixel in [('grass_block_side',(.3,.15,.05,1)),
+                               ('grass_block_side_overlay',color)]:
+            image = bpy.data.images.new(texture+'.png', width=4, height=4)
+            image.pixels[:] = list(pixel)*16
+            image.filepath_raw = str(directory/(texture+'.png'))
+            image.file_format = 'PNG'
+            image.save()
+            images.append(image)
+        return images
+    base_a, overlay_a = pack_images('pack_a',(.2,.7,.3,.6))
+    base_b, overlay_b = pack_images('pack_b',(.6,.6,.6,.4))
+    for precomposited in (False, True):
+        bpy.ops.object.select_all(action='DESELECT')
+        bpy.ops.mesh.primitive_plane_add()
+        obj = bpy.context.object
+        original = external('grass_block_side',(.3,.15,.05,1),True)
+        source = next(n for n in original.node_tree.nodes if n.type == 'TEX_IMAGE')
+        source.image = base_a
+        if precomposited:
+            layer = original.node_tree.nodes.new('ShaderNodeTexImage')
+            layer.image = overlay_a
+            layer['MCPREP_diffuse'] = True
+            output = addon.world_materials.composite_layer(original.node_tree.nodes,
+                original.node_tree.links, source.outputs['Color'], layer.outputs['Color'], layer.outputs['Alpha'])
+            original.node_tree.links.new(output, original.node_tree.nodes['Add Color'].inputs[1])
+        obj.data.materials.append(original)
+        check(addon.biome_materials.classify(original) == 'GRASS_SIDE', 'Side composite classified')
+        check(bpy.ops.mcenv.detect_biome() == {'FINISHED'}, 'Apply external grass side')
+        bound = obj.active_material
+        node = next(n for n in bound.node_tree.nodes if n.get('mcenv_side_overlay'))
+        check(node.image == overlay_a, 'Uses active pack overlay, not bundled vanilla')
+        check(sum(n.type == 'TEX_IMAGE' and n.image == overlay_a for n in bound.node_tree.nodes) == 1,
+              'Existing overlay is reused without duplication')
+        check(bound.node_tree.nodes['Principled BSDF'].inputs['Alpha'].links[0].from_node.image == base_a,
+              'Side alpha branch unchanged')
+        node_count, image_count = len(bound.node_tree.nodes), len(bpy.data.images)
+        p.biome = 'DESERT'
+        check(node.image == overlay_a, 'Changing biome does not replace pack image')
+        check(bpy.ops.mcenv.detect_biome() == {'FINISHED'}, 'Repeat biome binding')
+        check(len(bound.node_tree.nodes) == node_count and len(bpy.data.images) == image_count,
+              'Repeat apply adds no nodes or images')
+        next(n for n in bound.node_tree.nodes if n.type == 'TEX_IMAGE' and not n.get('mcenv_side_overlay')).image = base_b
+        check(bpy.ops.mcenv.detect_biome() == {'FINISHED'}, 'Reapply after diffuse pack swap')
+        check(node.image == overlay_b, 'Overlay follows changed side texture source')
+        p.biome = 'CUSTOM'
+        check(node.image == overlay_b, 'Later automatic refresh preserves swapped overlay')
+        check(bpy.ops.mcenv.restore_biome() == {'FINISHED'} and obj.active_material == original,
+              'Restore keeps untouched original side shader')
+
+    # Packed ZIP assets share native image loading and are cached by content.
+    archive = root/'active_pack.zip'
+    with zipfile.ZipFile(archive,'w') as z:
+        z.write(root/'pack_b'/'grass_block_side_overlay.png',
+                'assets/minecraft/textures/block/grass_block_side_overlay.png')
+    scene.mcenv_world.texture_pack = str(archive)
+    original = external('grass_block_side',(.3,.15,.05,1),None)
+    source = next(n for n in original.node_tree.nodes if n.type == 'TEX_IMAGE')
+    resolved = addon.biome_materials.side_overlay_image(original,source)
+    check(bool(resolved.packed_file) and bool(resolved.get('mcenv_overlay_digest')),
+          'External overlay uses native packed ZIP loader')
+    check(addon.biome_materials.side_overlay_image(original,source) == resolved,
+          'Repeated ZIP lookup shares packed image')
+    scene.mcenv_world.texture_pack = ''
+
+# Dial geometry: overlapping N-panel/tools, bottom clicks and tiny split editors.
+R = SimpleNamespace
+for width, height, scale in ((1024,608,1), (500,330,1.75), (260,210,1)):
+    region = R(x=20,y=40,width=width,height=height,type='WINDOW')
+    ui_width = min(300,width//3)
+    sidebar = R(x=region.x+width-ui_width,y=40,width=ui_width,height=height,type='UI')
+    tools = R(x=20,y=40,width=40,height=height,type='TOOLS')
+    for mouse_y in (40,60,40+height):
+        s,r,(cx,cy) = addon.overlay.dial_geometry(region,[region,sidebar,tools],20+width,mouse_y,scale)
+        check(cx-132*s >= 40-1e-5 and cx+132*s <= width-ui_width+1e-5,
+              'Whole dial stays left of overlapping sidebar and right of toolbar')
+        check(cy-161*s >= -1e-5 and cy+149*s <= height+1e-5,
+              'Dial and both captions stay above viewport bottom and below top')
+
+
 class FieldLayout:
     def __init__(self): self.children=[]; self.calls=[]
     def row(self, **kwargs):
@@ -174,6 +262,61 @@ with tempfile.TemporaryDirectory(prefix='mcenv_220_') as temp:
         finally:
             session.close(rollback=True)
         check(not any(c.get('mcenv_world_root') for c in scene.collection.children), mode+' rollback cleans newly created empty root')
+
+    # Exact final mesh visibility, not just retained block IDs.
+    s.visible_faces_only = True
+    expected = {((19,-6,4),'up'), ((19,-4,4),'down'),
+                ((19,-5,3),'south'), ((19,-5,5),'north')}
+    for mode in ('TYPES','CHUNKS','BLOCKS'):
+        s.mode = mode
+        session = addon.world_import.ImportSession(bpy.context)
+        try:
+            for _ in session.run(): pass
+            check(session.visible_faces_only, mode+' visible-face option enabled')
+            for pos, direction in expected:
+                faces = list(session.visible_surfaces(pos,session.reader.block(*pos)))
+                check(any(face[3] == direction for component,face in faces), mode+' inward tunnel '+direction+' retained')
+                opposite = {'up':'down','down':'up','north':'south','south':'north'}[direction]
+                check(not any(face[3] == opposite for component,face in faces), mode+' shell reverse face removed')
+            check(not any(face[3] in {'down','west'} for component,face in
+                          session.visible_surfaces((14,0,4),session.reader.block(14,0,4))),
+                  mode+' cut-side caps and terrain underside omitted')
+            check(session.collection['mcenv_visible_faces_only'], mode+' visibility provenance saved')
+        finally:
+            session.close(rollback=True)
+    s.surface_only = False
+    session = addon.world_import.ImportSession(bpy.context)
+    check(not session.visible_faces_only, 'Visible-faces setting ignored when Surface only is off')
+    session.close(rollback=True)
+    s.surface_only = True
+    s.visible_faces_only = False
+
+    # Flat-world final meshes contain only top faces, with no unused vertices.
+    previous_folder, previous_bounds = s.folder, (s.min_x,s.min_y,s.min_z,s.max_x,s.max_y,s.max_z)
+    s.folder = str(create_world(root/'flat', {(x,y,z):'minecraft:stone'
+        for x in range(3) for z in range(3) for y in range(3)}))
+    s.min_x,s.min_y,s.min_z,s.max_x,s.max_y,s.max_z = (0,0,0,2,4,2)
+    for mode in ('TYPES','CHUNKS','BLOCKS'):
+        s.mode = mode
+        sizes = []
+        for visible in (False,True):
+            s.visible_faces_only = visible
+            session = addon.world_import.ImportSession(bpy.context)
+            try:
+                for _ in session.run(): pass
+                faces = sum(len(o.data.polygons) for o in session.collection.objects)
+                vertices = sum(len(o.data.vertices) for o in session.collection.objects)
+                sizes.append((faces,vertices))
+                if visible:
+                    check(faces == 9, mode+' final flat mesh has exactly nine top faces')
+                    check(all(p.normal.z > .99 for o in session.collection.objects for p in o.data.polygons),
+                          mode+' actual mesh contains no bottom/side faces')
+            finally:
+                session.close(rollback=True)
+        check(sizes[1][0] < sizes[0][0] and sizes[1][1] < sizes[0][1], mode+' actual face and vertex counts reduced')
+    s.folder = previous_folder
+    s.min_x,s.min_y,s.min_z,s.max_x,s.max_y,s.max_z = previous_bounds
+    s.visible_faces_only = False
 
     # Completed imports reuse the root, separate each imported world, and select
     # only imported objects AFTER optional environment creation.

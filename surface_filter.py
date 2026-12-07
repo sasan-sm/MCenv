@@ -129,6 +129,19 @@ class SurfaceEnvelope:
         for _ in self.finalize_steps():
             pass
 
+    def exposes_face(self, position, offset):
+        """Face borders surface-connected space, not discarded terrain/cut caps.
+
+        The top cut remains visible when Max Y clips terrain. Side and bottom
+        selection cuts are deliberately open. This is topology visibility, not
+        camera-facing culling: tunnel ceilings and both walls remain visible.
+        """
+        neighbor = tuple(position[i] + offset[i] for i in range(3))
+        index = self.index(neighbor)
+        if index is None:
+            return offset == (0, 1, 0)
+        return self.cells[index] == 2
+
     def keeps(self, position):
         index = self.index(position)
         return index is not None and (self.cells[index] >= 2 or
