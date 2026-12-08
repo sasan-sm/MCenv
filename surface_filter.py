@@ -6,26 +6,29 @@ boundaries. Thus open caves survive, sealed caves and deep cut walls do not.
 The previous terrain/above-ground structure envelope is retained as well.
 Byte masks and integer arrays bound auxiliary memory by selection volume.
 """
+
 from array import array
 from functools import lru_cache
 
 
-TERRAIN = frozenset('''
+TERRAIN = frozenset(
+    """
 stone granite diorite andesite deepslate tuff calcite bedrock
  dirt grass_block podzol mycelium coarse_dirt rooted_dirt dirt_path farmland
  mud packed_mud clay gravel sand red_sand sandstone red_sandstone
  snow snow_block powder_snow ice packed_ice blue_ice frosted_ice
  netherrack soul_sand soul_soil basalt smooth_basalt blackstone end_stone
  obsidian crying_obsidian magma_block moss_block pale_moss_block
- sculk terracotta dripstone_block'''.split())
+ sculk terracotta dripstone_block""".split()
+)
 
 
 @lru_cache(maxsize=8192)
 def natural_terrain(identifier):
-    namespace, _, name = identifier.partition(':')
-    if namespace != 'minecraft':
+    namespace, _, name = identifier.partition(":")
+    if namespace != "minecraft":
         return False
-    return name in TERRAIN or name.endswith(('_ore', '_terracotta'))
+    return name in TERRAIN or name.endswith(("_ore", "_terracotta"))
 
 
 class SurfaceEnvelope:
@@ -36,23 +39,24 @@ class SurfaceEnvelope:
     Every six-face neighbor of connected space is kept, exactly one block deep.
     Topmost solids are also kept when Max Y clips the terrain itself.
     """
+
     def __init__(self, bounds):
         self.bounds = bounds
-        self.nx, self.ny, self.nz = (bounds[i+3]-bounds[i]+1 for i in range(3))
+        self.nx, self.ny, self.nz = (bounds[i + 3] - bounds[i] + 1 for i in range(3))
         if min(self.nx, self.ny, self.nz) <= 0:
-            raise ValueError('Invalid surface bounds')
+            raise ValueError("Invalid surface bounds")
         self.plane = self.nx * self.nz
         self.cells = bytearray(self.plane * self.ny)
-        self.empty_height = bounds[1]-1
-        self.floors = array('i', [self.empty_height]) * self.plane
-        self.fallback = array('i', [self.empty_height]) * self.plane
+        self.empty_height = bounds[1] - 1
+        self.floors = array("i", [self.empty_height]) * self.plane
+        self.fallback = array("i", [self.empty_height]) * self.plane
         self.cutoffs = None
 
     def index(self, position):
-        x, y, z = (position[i]-self.bounds[i] for i in range(3))
+        x, y, z = (position[i] - self.bounds[i] for i in range(3))
         if not (0 <= x < self.nx and 0 <= y < self.ny and 0 <= z < self.nz):
             return None
-        return y*self.plane + z*self.nx + x
+        return y * self.plane + z * self.nx + x
 
     def observe(self, position, state, fluid=False, opaque=False):
         index = self.index(position)
@@ -75,32 +79,38 @@ class SurfaceEnvelope:
         for column in range(plane):
             if heights[column] == self.empty_height:
                 heights[column] = self.fallback[column]
-            if (column+1) % budget == 0:
+            if (column + 1) % budget == 0:
                 yield
-        self.cutoffs = array('i', [self.bounds[1]]) * plane
+        self.cutoffs = array("i", [self.bounds[1]]) * plane
         for column, height in enumerate(heights):
             if height != self.empty_height:
                 x, z = column % nx, column // nx
                 neighbors = []
-                if x: neighbors.append(column-1)
-                if x+1 < nx: neighbors.append(column+1)
-                if z: neighbors.append(column-nx)
-                if z+1 < self.nz: neighbors.append(column+nx)
-                self.cutoffs[column] = min([height] + [heights[n] for n in neighbors
-                    if heights[n] != self.empty_height])
-            if (column+1) % budget == 0:
+                if x:
+                    neighbors.append(column - 1)
+                if x + 1 < nx:
+                    neighbors.append(column + 1)
+                if z:
+                    neighbors.append(column - nx)
+                if z + 1 < self.nz:
+                    neighbors.append(column + nx)
+                self.cutoffs[column] = min(
+                    [height]
+                    + [heights[n] for n in neighbors if heights[n] != self.empty_height]
+                )
+            if (column + 1) % budget == 0:
                 yield
         self.floors = self.fallback = None
         del heights
-        stack = array('I')
-        top = size-plane
+        stack = array("I")
+        top = size - plane
         for index in range(top, size):
             if cells[index] == 1:
                 cells[index] = 3
             else:
                 cells[index] = 2
                 stack.append(index)
-            if (index-top+1) % budget == 0:
+            if (index - top + 1) % budget == 0:
                 yield
         processed = 0
         while stack:
@@ -108,12 +118,18 @@ class SurfaceEnvelope:
             x = index % nx
             z = (index % plane) // nx
             neighbors = []
-            if x: neighbors.append(index-1)
-            if x+1 < nx: neighbors.append(index+1)
-            if z: neighbors.append(index-nx)
-            if z+1 < self.nz: neighbors.append(index+nx)
-            if index >= plane: neighbors.append(index-plane)
-            if index+plane < size: neighbors.append(index+plane)
+            if x:
+                neighbors.append(index - 1)
+            if x + 1 < nx:
+                neighbors.append(index + 1)
+            if z:
+                neighbors.append(index - nx)
+            if z + 1 < self.nz:
+                neighbors.append(index + nx)
+            if index >= plane:
+                neighbors.append(index - plane)
+            if index + plane < size:
+                neighbors.append(index + plane)
             for neighbor in neighbors:
                 value = cells[neighbor]
                 if value == 1:
@@ -144,5 +160,10 @@ class SurfaceEnvelope:
 
     def keeps(self, position):
         index = self.index(position)
-        return index is not None and (self.cells[index] >= 2 or
-            (self.cutoffs is not None and position[1] >= self.cutoffs[index % self.plane]))
+        return index is not None and (
+            self.cells[index] >= 2
+            or (
+                self.cutoffs is not None
+                and position[1] >= self.cutoffs[index % self.plane]
+            )
+        )

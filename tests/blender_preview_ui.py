@@ -4,6 +4,7 @@
 Exercises real windows, viewport ray picking, modal timers and scene import.
 No test-only code paths are present in the add-on.
 """
+
 from pathlib import Path
 import importlib.util
 import os
@@ -14,232 +15,441 @@ import traceback
 import subprocess
 
 # A real X11 window manager is needed to map/resize GUI windows under Xvfb.
-wm_process = subprocess.Popen(['openbox'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+wm_process = subprocess.Popen(
+    ["openbox"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+)
 
 import bpy
+
 bpy.context.preferences.view.show_splash = False
-bpy.context.preferences.system.viewport_aa = 'OFF'
+bpy.context.preferences.system.viewport_aa = "OFF"
 from mathutils import Vector
 from bpy_extras import view3d_utils
 from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0,str(ROOT/'tests'))
+sys.path.insert(0, str(ROOT / "tests"))
 from fixtures import create_world, create_resources
-spec = importlib.util.spec_from_file_location('mcenv_ui_test',ROOT/'__init__.py',submodule_search_locations=[str(ROOT)])
-addon = importlib.util.module_from_spec(spec); sys.modules[spec.name] = addon; spec.loader.exec_module(addon)
+
+spec = importlib.util.spec_from_file_location(
+    "mcenv_ui_test", ROOT / "__init__.py", submodule_search_locations=[str(ROOT)]
+)
+addon = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = addon
+spec.loader.exec_module(addon)
 addon.register()
 pmod = addon.world_preview
-artifacts = ROOT.parent/'.test_artifacts'
+artifacts = ROOT.parent / ".test_artifacts"
 artifacts.mkdir(exist_ok=True)
-temp = tempfile.TemporaryDirectory(prefix='mcenv_ui_')
+temp = tempfile.TemporaryDirectory(prefix="mcenv_ui_")
 root = Path(temp.name)
-blocks = {(x,0,z):'minecraft:grass_block' for x in range(-16,32) for z in range(-16,32)}
-blocks.update({(x,y,z):'minecraft:stone' for x in range(4,9) for z in range(4,9) for y in range(1,6)})
-world = create_world(root/'saves'/'World',blocks,version=5023,palette_format='mixed')
-resource = Path(os.environ['MCENV_TEST_CLIENT']) if os.environ.get('MCENV_TEST_CLIENT') else create_resources(root/'assets.zip')
+blocks = {
+    (x, 0, z): "minecraft:grass_block" for x in range(-16, 32) for z in range(-16, 32)
+}
+blocks.update(
+    {
+        (x, y, z): "minecraft:stone"
+        for x in range(4, 9)
+        for z in range(4, 9)
+        for y in range(1, 6)
+    }
+)
+world = create_world(
+    root / "saves" / "World", blocks, version=5023, palette_format="mixed"
+)
+resource = (
+    Path(os.environ["MCENV_TEST_CLIENT"])
+    if os.environ.get("MCENV_TEST_CLIENT")
+    else create_resources(root / "assets.zip")
+)
 main = bpy.context.window
 source = main.scene
-area = next(a for a in main.screen.areas if a.type=='VIEW_3D')
+area = next(a for a in main.screen.areas if a.type == "VIEW_3D")
 s = source.mcenv_world
-s.saves = str(world.parent); s.folder = str(world); s.resources = str(resource)
+s.saves = str(world.parent)
+s.folder = str(world)
+s.resources = str(resource)
 s.preview_radius = 1
 # Full textured workflow: saved SOLID preferences now migrate to Material
 # Preview. This older comprehensive test needs adequate GPU/host memory.
 # For bounded CI, use blender_patch_ui.py with MCENV_UI_COLORED=1 instead.
-s.preview_shading = 'SOLID'
-original = (len(bpy.data.objects),len(bpy.data.meshes),len(bpy.data.materials),len(bpy.data.scenes),len(bpy.data.images))
-original_bounds = tuple(getattr(s,k) for k in pmod._BOUND_KEYS)
+s.preview_shading = "SOLID"
+original = (
+    len(bpy.data.objects),
+    len(bpy.data.meshes),
+    len(bpy.data.materials),
+    len(bpy.data.scenes),
+    len(bpy.data.images),
+)
+original_bounds = tuple(getattr(s, k) for k in pmod._BOUND_KEYS)
 started = time.monotonic()
-state = {'stage':0,'wait':0}
+state = {"stage": 0, "wait": 0}
 
 
 def check(value, message):
-    if not value: raise AssertionError(message)
-    print('UI PASS:',message,flush=True)
+    if not value:
+        raise AssertionError(message)
+    print("UI PASS:", message, flush=True)
 
 
 def original_context():
-    return bpy.context.temp_override(window=main,area=area,region=pmod.region_for(area))
+    return bpy.context.temp_override(
+        window=main, area=area, region=pmod.region_for(area)
+    )
 
 
 def quit_success():
     addon.unregister()
     wm_process.terminate()
-    print('MCENV_PREVIEW_UI_ALL_PASSED',flush=True)
+    print("MCENV_PREVIEW_UI_ALL_PASSED", flush=True)
     bpy.ops.wm.quit_blender()
 
 
 def update():
     try:
-        if time.monotonic()-started > 130: raise AssertionError('UI test timed out: ' + str(state))
-        stage = state['stage']
+        if time.monotonic() - started > 130:
+            raise AssertionError("UI test timed out: " + str(state))
+        stage = state["stage"]
         if stage == 0:
             with original_context():
                 # The same invocation used by the user's Import World button.
-                result = bpy.ops.mcenv.import_world('INVOKE_DEFAULT')
-            check(result=={'RUNNING_MODAL'},'Import World opens native save chooser dialog')
-            state['stage'] = .5
-            return .7
-        elif stage == .5:
-            subprocess.run(['scrot','--overwrite',str(artifacts/'browser.png')],check=True)
+                result = bpy.ops.mcenv.import_world("INVOKE_DEFAULT")
+            check(
+                result == {"RUNNING_MODAL"},
+                "Import World opens native save chooser dialog",
+            )
+            state["stage"] = 0.5
+            return 0.7
+        elif stage == 0.5:
+            subprocess.run(
+                ["scrot", "--overwrite", str(artifacts / "browser.png")], check=True
+            )
             # Confirm the dialog through its default action; absolute button
             # coordinates become invalid whenever the chooser adds a setting.
-            subprocess.run(['xdotool','key','Return'],check=True)
-            state['stage'] = 1
+            subprocess.run(["xdotool", "key", "Return"], check=True)
+            state["stage"] = 1
         elif stage == 1:
             p = pmod._PREVIEW
-            if p is None or p.iterator is not None: return .1
-            check(len(bpy.context.window_manager.windows)==2,'Two independent Blender windows')
-            check(main.scene==source and p.window.scene!=source,'Preview isolated from original scene')
-            check(len(source.objects)==3,'Original scene objects untouched')
-            check(p.faces > 1000 and p.objects,'Voxel preview geometry generated by focus-independent timer')
-            check(p.box.show_in_front and len(p.box.data.edges)==12,'3D wireframe selection box')
-            check(p.loaded==9 and not p.errors and not p.proxy_chunks,'Every requested detailed preview chunk processed')
-            check(not p.resources.missing and not p.missing_textures,'No missing models/textures for grass and stone')
-            check(p.resources and p.images and all(o.data.uv_layers for o in p.objects),
-                  'Local client models/textures generate packed images and UV preview')
+            if p is None or p.iterator is not None:
+                return 0.1
+            check(
+                len(bpy.context.window_manager.windows) == 2,
+                "Two independent Blender windows",
+            )
+            check(
+                main.scene == source and p.window.scene != source,
+                "Preview isolated from original scene",
+            )
+            check(len(source.objects) == 3, "Original scene objects untouched")
+            check(
+                p.faces > 1000 and p.objects,
+                "Voxel preview geometry generated by focus-independent timer",
+            )
+            check(
+                p.box.show_in_front and len(p.box.data.edges) == 12,
+                "3D wireframe selection box",
+            )
+            check(
+                p.loaded == 9 and not p.errors and not p.proxy_chunks,
+                "Every requested detailed preview chunk processed",
+            )
+            check(
+                not p.resources.missing and not p.missing_textures,
+                "No missing models/textures for grass and stone",
+            )
+            check(
+                p.resources and p.images and all(o.data.uv_layers for o in p.objects),
+                "Local client models/textures generate packed images and UV preview",
+            )
             # Project known block centers, then use the actual viewport ray picker.
-            p.area.spaces.active.region_3d.view_location = Vector((4,-4,0))
+            p.area.spaces.active.region_3d.view_location = Vector((4, -4, 0))
             p.area.spaces.active.region_3d.view_distance = 90
             p.area.tag_redraw()
-            state['stage'] = 2
-            return .3
+            state["stage"] = 2
+            return 0.3
         elif stage == 2:
             p = pmod._PREVIEW
-            with bpy.context.temp_override(window=p.window,area=p.area,region=pmod.region_for(p.area)):
+            with bpy.context.temp_override(
+                window=p.window, area=p.area, region=pmod.region_for(p.area)
+            ):
                 region = pmod.region_for(p.area)
                 rv = p.area.spaces.active.region_3d
-                for point in [(-4.5,-4.5,1),(15.5,-15.5,1)]:
-                    local = Vector(point)-Vector((p.origin[0],-p.origin[2],p.origin[1]))
-                    xy = view3d_utils.location_3d_to_region_2d(region,rv,local)
-                    check(xy is not None,'Test block projects into viewport')
-                    p.pick(bpy.context,SimpleNamespace(mouse_x=region.x+xy.x,mouse_y=region.y+xy.y))
-                check((s.min_x,s.max_x,s.min_z,s.max_z)==(-5,15,4,15),'Actual 3D ray picking selects inclusive block coordinates')
-                s.min_y=-3; s.max_y=6
+                for point in [(-4.5, -4.5, 1), (15.5, -15.5, 1)]:
+                    local = Vector(point) - Vector(
+                        (p.origin[0], -p.origin[2], p.origin[1])
+                    )
+                    xy = view3d_utils.location_3d_to_region_2d(region, rv, local)
+                    check(xy is not None, "Test block projects into viewport")
+                    p.pick(
+                        bpy.context,
+                        SimpleNamespace(
+                            mouse_x=region.x + xy.x, mouse_y=region.y + xy.y
+                        ),
+                    )
+                check(
+                    (s.min_x, s.max_x, s.min_z, s.max_z) == (-5, 15, 4, 15),
+                    "Actual 3D ray picking selects inclusive block coordinates",
+                )
+                s.min_y = -3
+                s.max_y = 6
                 p.update_box()
             # Exercise projected XYZ handles with the same event coordinates
             # the modal receives, including clamping and inclusive endpoints.
             for axis in range(3):
-                handle = next(h for h in p.handles if h[0]==axis and h[1]==1)
-                with bpy.context.temp_override(window=p.window,area=p.area,region=pmod.region_for(p.area)):
+                handle = next(h for h in p.handles if h[0] == axis and h[1] == 1)
+                with bpy.context.temp_override(
+                    window=p.window, area=p.area, region=pmod.region_for(p.area)
+                ):
                     region = pmod.region_for(p.area)
-                    xy = view3d_utils.location_3d_to_region_2d(region,p.area.spaces.active.region_3d,handle[2])
-                    event = SimpleNamespace(mouse_x=region.x+xy.x,mouse_y=region.y+xy.y)
-                    check(p.begin_drag(event),'Start %s axis box-face drag' % 'XYZ'[axis])
-                    key,old,start,direction = p.drag
-                    p.drag_to(SimpleNamespace(mouse_x=start.x+direction.x*3,mouse_y=start.y+direction.y*3))
-                    check(getattr(s,key)==old+3,'Resize %s bound by exactly three blocks' % 'XYZ'[axis])
+                    xy = view3d_utils.location_3d_to_region_2d(
+                        region, p.area.spaces.active.region_3d, handle[2]
+                    )
+                    event = SimpleNamespace(
+                        mouse_x=region.x + xy.x, mouse_y=region.y + xy.y
+                    )
+                    check(
+                        p.begin_drag(event), "Start %s axis box-face drag" % "XYZ"[axis]
+                    )
+                    key, old, start, direction = p.drag
+                    p.drag_to(
+                        SimpleNamespace(
+                            mouse_x=start.x + direction.x * 3,
+                            mouse_y=start.y + direction.y * 3,
+                        )
+                    )
+                    check(
+                        getattr(s, key) == old + 3,
+                        "Resize %s bound by exactly three blocks" % "XYZ"[axis],
+                    )
                     p.drag = None
             # Open the MCenv sidebar tab through a real X11 mouse event.
-            wid = subprocess.check_output(['xdotool','getwindowfocus'],text=True).strip()
-            subprocess.run(['xdotool','mousemove','--window',wid,str(p.area.width-12),'222','click','1'],check=True)
-            state['stage']=2.5
-            return .5
+            wid = subprocess.check_output(
+                ["xdotool", "getwindowfocus"], text=True
+            ).strip()
+            subprocess.run(
+                [
+                    "xdotool",
+                    "mousemove",
+                    "--window",
+                    wid,
+                    str(p.area.width - 12),
+                    "222",
+                    "click",
+                    "1",
+                ],
+                check=True,
+            )
+            state["stage"] = 2.5
+            return 0.5
         elif stage == 2.5:
-            subprocess.run(['scrot','--overwrite',str(artifacts/'preview.png')],check=True)
-            pmod._PREVIEW.action='CANCEL'; state['stage']=3
+            subprocess.run(
+                ["scrot", "--overwrite", str(artifacts / "preview.png")], check=True
+            )
+            pmod._PREVIEW.action = "CANCEL"
+            state["stage"] = 3
         elif stage == 3:
-            if pmod._PREVIEW or len(bpy.context.window_manager.windows)!=1: return .1
-            check(tuple(getattr(s,k) for k in pmod._BOUND_KEYS)==original_bounds,'Cancel restores numeric bounds')
-            current = (len(bpy.data.objects),len(bpy.data.meshes),len(bpy.data.materials),len(bpy.data.scenes),len(bpy.data.images))
-            check(current==original,'Cancel removes all preview datablocks')
-            with original_context(): pmod.open_preview(bpy.context)
-            state['stage']=4
+            if pmod._PREVIEW or len(bpy.context.window_manager.windows) != 1:
+                return 0.1
+            check(
+                tuple(getattr(s, k) for k in pmod._BOUND_KEYS) == original_bounds,
+                "Cancel restores numeric bounds",
+            )
+            current = (
+                len(bpy.data.objects),
+                len(bpy.data.meshes),
+                len(bpy.data.materials),
+                len(bpy.data.scenes),
+                len(bpy.data.images),
+            )
+            check(current == original, "Cancel removes all preview datablocks")
+            with original_context():
+                pmod.open_preview(bpy.context)
+            state["stage"] = 4
         elif stage == 4:
             p = pmod._PREVIEW
-            if p.iterator is not None: return .1
+            if p.iterator is not None:
+                return 0.1
             # Validate actual Blender action operator, then final import routing.
-            for k,v in zip(pmod._BOUND_KEYS,(4,0,4,8,5,8)): setattr(s,k,v)
-            with bpy.context.temp_override(window=p.window,area=p.area,region=pmod.region_for(p.area)):
-                check(bpy.ops.mcenv.preview_action(action='IMPORT')=={'FINISHED'},'Preview import button queues confirmation')
-            state['stage']=5; state['wait']=time.monotonic()+1
+            for k, v in zip(pmod._BOUND_KEYS, (4, 0, 4, 8, 5, 8)):
+                setattr(s, k, v)
+            with bpy.context.temp_override(
+                window=p.window, area=p.area, region=pmod.region_for(p.area)
+            ):
+                check(
+                    bpy.ops.mcenv.preview_action(action="IMPORT") == {"FINISHED"},
+                    "Preview import button queues confirmation",
+                )
+            state["stage"] = 5
+            state["wait"] = time.monotonic() + 1
         elif stage == 5:
-            if time.monotonic()<state['wait']: return .1
-            check(pmod._PREVIEW is None,'Confirm closes/disposes temporary preview')
-            state['stage']=6
+            if time.monotonic() < state["wait"]:
+                return 0.1
+            check(pmod._PREVIEW is None, "Confirm closes/disposes temporary preview")
+            state["stage"] = 6
         elif stage == 6:
-            imported = [c for c in bpy.data.collections if 'mcenv_geometry' in c]
-            if not imported or addon.world_import._ACTIVE: return .1
-            check(len(bpy.context.window_manager.windows)==1,'Final import returns to original window')
-            check(imported[0] in list(source.collection.children),'Geometry imported into original scene')
-            check(tuple(imported[0]['mcenv_bounds_xyz'])==(4,0,4,8,5,8),'Exact selected volume passed to final importer')
-            check(not any(scene.get('mcenv_preview_scene') for scene in bpy.data.scenes),'No temporary scene remains')
-            check(not any(o.name.startswith('Preview ') for o in bpy.data.objects),'No preview mesh leaked into final scene')
-            state['after_import'] = (len(bpy.data.objects),len(bpy.data.meshes),len(bpy.data.materials),len(bpy.data.scenes),len(bpy.data.images))
-            with original_context(): pmod.open_preview(bpy.context)
-            state['stage']=7
+            imported = [c for c in bpy.data.collections if "mcenv_geometry" in c]
+            if not imported or addon.world_import._ACTIVE:
+                return 0.1
+            check(
+                len(bpy.context.window_manager.windows) == 1,
+                "Final import returns to original window",
+            )
+            check(
+                imported[0] in list(source.collection.children),
+                "Geometry imported into original scene",
+            )
+            check(
+                tuple(imported[0]["mcenv_bounds_xyz"]) == (4, 0, 4, 8, 5, 8),
+                "Exact selected volume passed to final importer",
+            )
+            check(
+                not any(scene.get("mcenv_preview_scene") for scene in bpy.data.scenes),
+                "No temporary scene remains",
+            )
+            check(
+                not any(o.name.startswith("Preview ") for o in bpy.data.objects),
+                "No preview mesh leaked into final scene",
+            )
+            state["after_import"] = (
+                len(bpy.data.objects),
+                len(bpy.data.meshes),
+                len(bpy.data.materials),
+                len(bpy.data.scenes),
+                len(bpy.data.images),
+            )
+            with original_context():
+                pmod.open_preview(bpy.context)
+            state["stage"] = 7
         elif stage == 7:
             p = pmod._PREVIEW
-            if p.iterator is not None: return .1
-            p.s.preview_x=16
-            p.action='RELOAD'
-            state['stage']=8
-            return .5
+            if p.iterator is not None:
+                return 0.1
+            p.s.preview_x = 16
+            p.action = "RELOAD"
+            state["stage"] = 8
+            return 0.5
         elif stage == 8:
             p = pmod._PREVIEW
-            if p.iterator is not None: return .1
-            check(p.s.preview_x==16 and p.faces>0,'Reload center rebuilds bounded preview')
-            with bpy.context.temp_override(window=p.window): bpy.ops.wm.window_close()
-            state['stage']=9
+            if p.iterator is not None:
+                return 0.1
+            check(
+                p.s.preview_x == 16 and p.faces > 0,
+                "Reload center rebuilds bounded preview",
+            )
+            with bpy.context.temp_override(window=p.window):
+                bpy.ops.wm.window_close()
+            state["stage"] = 9
         elif stage == 9:
-            if pmod._PREVIEW is not None: return .1
-            current = (len(bpy.data.objects),len(bpy.data.meshes),len(bpy.data.materials),len(bpy.data.scenes),len(bpy.data.images))
-            check(current==state['after_import'],'Native window close removes all preview data')
-            with original_context(): pmod.open_preview(bpy.context)
-            state['stage']=10
+            if pmod._PREVIEW is not None:
+                return 0.1
+            current = (
+                len(bpy.data.objects),
+                len(bpy.data.meshes),
+                len(bpy.data.materials),
+                len(bpy.data.scenes),
+                len(bpy.data.images),
+            )
+            check(
+                current == state["after_import"],
+                "Native window close removes all preview data",
+            )
+            with original_context():
+                pmod.open_preview(bpy.context)
+            state["stage"] = 10
         elif stage == 10:
-            if pmod._PREVIEW.iterator is not None: return .1
-            with original_context(): bpy.ops.wm.save_as_mainfile(filepath=str(root/'safe_preview_save.blend'))
-            state['stage']=11
-            return .3
+            if pmod._PREVIEW.iterator is not None:
+                return 0.1
+            with original_context():
+                bpy.ops.wm.save_as_mainfile(
+                    filepath=str(root / "safe_preview_save.blend")
+                )
+            state["stage"] = 11
+            return 0.3
         elif stage == 11:
-            check(pmod._PREVIEW is None,'Saving auto-disposes temporary preview')
-            current = (len(bpy.data.objects),len(bpy.data.meshes),len(bpy.data.materials),len(bpy.data.scenes),len(bpy.data.images))
-            check(current==state['after_import'],'Saving leaves no temporary preview datablocks')
-            s.resources = str(root/'missing-client.jar')
-            with original_context(): pmod.open_preview(bpy.context)
-            state['stage']=12
+            check(pmod._PREVIEW is None, "Saving auto-disposes temporary preview")
+            current = (
+                len(bpy.data.objects),
+                len(bpy.data.meshes),
+                len(bpy.data.materials),
+                len(bpy.data.scenes),
+                len(bpy.data.images),
+            )
+            check(
+                current == state["after_import"],
+                "Saving leaves no temporary preview datablocks",
+            )
+            s.resources = str(root / "missing-client.jar")
+            with original_context():
+                pmod.open_preview(bpy.context)
+            state["stage"] = 12
         elif stage == 12:
             p = pmod._PREVIEW
-            if p.iterator is not None: return .1
-            check(p.resources is None and p.faces>0,'Invalid client path falls back to colored preview')
-            s.preview_low=100; s.preview_high=0
-            p.action='RELOAD'
-            state['stage']=13
-            return .3
+            if p.iterator is not None:
+                return 0.1
+            check(
+                p.resources is None and p.faces > 0,
+                "Invalid client path falls back to colored preview",
+            )
+            s.preview_low = 100
+            s.preview_high = 0
+            p.action = "RELOAD"
+            state["stage"] = 13
+            return 0.3
         elif stage == 13:
             p = pmod._PREVIEW
-            check(p is not None and not p.closed and p.preview_failure,'Preview data error keeps chooser open')
-            check(bpy.app.timers.is_registered(p.pump_callback),'Preview timer survives data error')
-            check(any('Preview paused' in t.as_string() for t in bpy.data.texts),
-                  'Preview error traceback remains in Blender Text Editor')
-            s.preview_low=-64; s.preview_high=319
-            p.action='RELOAD'; state['stage']=14
+            check(
+                p is not None and not p.closed and p.preview_failure,
+                "Preview data error keeps chooser open",
+            )
+            check(
+                bpy.app.timers.is_registered(p.pump_callback),
+                "Preview timer survives data error",
+            )
+            check(
+                any("Preview paused" in t.as_string() for t in bpy.data.texts),
+                "Preview error traceback remains in Blender Text Editor",
+            )
+            s.preview_low = -64
+            s.preview_high = 319
+            p.action = "RELOAD"
+            state["stage"] = 14
         elif stage == 14:
             p = pmod._PREVIEW
-            if p.iterator is not None: return .1
-            check(p.faces>0 and not p.preview_failure,'Reload recovers after preview failure')
-            s.min_x=10; s.max_x=0
-            p.action='IMPORT'; state['stage']=15
-            return .3
+            if p.iterator is not None:
+                return 0.1
+            check(
+                p.faces > 0 and not p.preview_failure,
+                "Reload recovers after preview failure",
+            )
+            s.min_x = 10
+            s.max_x = 0
+            p.action = "IMPORT"
+            state["stage"] = 15
+            return 0.3
         elif stage == 15:
             p = pmod._PREVIEW
-            check(p is not None and 'Invalid/too large' in s.status,'Invalid selection stays editable instead of closing')
-            p.action='CANCEL'; state['stage']=16
+            check(
+                p is not None and "Invalid/too large" in s.status,
+                "Invalid selection stays editable instead of closing",
+            )
+            p.action = "CANCEL"
+            state["stage"] = 16
         elif stage == 16:
-            if pmod._PREVIEW or len(bpy.context.window_manager.windows)!=1: return .1
+            if pmod._PREVIEW or len(bpy.context.window_manager.windows) != 1:
+                return 0.1
             quit_success()
             return None
-        return .1
+        return 0.1
     except Exception:
         traceback.print_exc()
-        (artifacts/'ui_failure.txt').write_text(traceback.format_exc())
+        (artifacts / "ui_failure.txt").write_text(traceback.format_exc())
         # Mark failure on disk because a GUI quit normally exits with zero.
         try:
-            if pmod._PREVIEW: pmod._PREVIEW.close(False)
-        finally: bpy.ops.wm.quit_blender()
+            if pmod._PREVIEW:
+                pmod._PREVIEW.close(False)
+        finally:
+            bpy.ops.wm.quit_blender()
         return None
 
 
-bpy.app.timers.register(update,first_interval=1)
+bpy.app.timers.register(update, first_interval=1)
