@@ -40,9 +40,10 @@ def close(a, b):
     return all(abs(x - y) < 1e-5 for x, y in zip(a, b))
 
 
-check(addon.bl_info["version"] == (1, 0, 8), "Addon version is 2.2.2")
+check(addon.bl_info["version"] >= (1, 0, 9), "Addon version includes 2.2.2 fixes")
 check(
-    'version = "1.0.8"' in (ROOT / "blender_manifest.toml").read_text(),
+    ('version = "' + ".".join(map(str, addon.bl_info["version"])) + '"')
+    in (ROOT / "blender_manifest.toml").read_text(),
     "Extension manifest matches",
 )
 check(

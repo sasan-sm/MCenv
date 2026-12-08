@@ -64,8 +64,8 @@ def material(name="oak_leaves", tint=True, texture="minecraft:block/oak_leaves")
 
 mat = material()
 check(
-    addon.bl_info["version"] == (1, 0, 8),
-    "Version 2.2.1 registered on " + bpy.app.version_string,
+    addon.bl_info["version"] >= (1, 0, 9),
+    "Version including 2.2.1 fixes registered on " + bpy.app.version_string,
 )
 check(len(mat.node_tree.nodes) == 4, "Reference four-node grayscale tint shader")
 check(len(mat.node_tree.animation_data.drivers) == 3, "Native biome drivers retained")

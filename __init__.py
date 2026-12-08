@@ -2,7 +2,7 @@
 bl_info = {
     "name": "MCenv",
     "author": "MCenv contributors <sasan.sm23@gmail.com>",
-    "version": (1, 0, 8),
+    "version": (1, 0, 9),
     "blender": (4, 2, 0),
     "location": "3D View > Sidebar > MCenv; Properties > World > MCenv",
     "description": "Independent Java world/OBJ import with Minecraft-inspired environment tools",

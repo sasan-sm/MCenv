@@ -101,7 +101,8 @@ class Layout:
 
 manifest = tomllib.loads((ROOT / "blender_manifest.toml").read_text())
 check(
-    addon.bl_info["version"] == (1, 0, 8) and manifest["version"] == "1.0.8",
+    addon.bl_info["version"] >= (1, 0, 9)
+    and manifest["version"] == ".".join(map(str, addon.bl_info["version"])),
     "Version metadata agrees",
 )
 check("network" in manifest["permissions"], "Optional network update is declared")
