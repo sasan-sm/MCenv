@@ -4,18 +4,42 @@
 World decoding and model resolution deliberately live in separate modules.
 Later particles/entities can consume state keys without changing this UI.
 """
+
 from pathlib import Path
 import json
+import zipfile
 import time
 import traceback
 
 import bpy
-from bpy.props import (StringProperty, IntProperty, BoolProperty, EnumProperty,
-                       CollectionProperty, PointerProperty, FloatVectorProperty)
+from bpy.props import (
+    StringProperty,
+    IntProperty,
+    BoolProperty,
+    EnumProperty,
+    CollectionProperty,
+    PointerProperty,
+    FloatVectorProperty,
+)
 from bpy_extras.io_utils import ImportHelper
 
-from .world_data import WorldReader, WorldError, minecraft_home, list_worlds, AIR
-from .world_models import Resources, DIRECTIONS, blender_position, material_key, block_group_key
+from .world_data import (
+    WorldReader,
+    WorldError,
+    minecraft_home,
+    list_worlds,
+    AIR,
+    find_client_jar,
+    client_version,
+    version_key,
+)
+from .world_models import (
+    Resources,
+    DIRECTIONS,
+    blender_position,
+    material_key,
+    block_group_key,
+)
 
 _ACTIVE = None
 
@@ -27,64 +51,190 @@ class MCENV_WorldEntry(bpy.types.PropertyGroup):
 
 
 class MCENV_WorldSettings(bpy.types.PropertyGroup):
-    saves: StringProperty(name='Minecraft saves', subtype='DIR_PATH', default=str(minecraft_home() / 'saves'))
+    saves: StringProperty(
+        name="World location",
+        subtype="DIR_PATH",
+        default=str(minecraft_home() / "saves"),
+        description="Vanilla saves, Prism/MultiMC launcher root, instances folder, or a single instance",
+    )
     worlds: CollectionProperty(type=MCENV_WorldEntry)
     selected: IntProperty(default=0)
-    folder: StringProperty(name='World folder', subtype='DIR_PATH', description='Java save containing level.dat; overrides the list when non-empty')
-    resources: StringProperty(name='Client JAR / resources', subtype='FILE_PATH', description='Local Minecraft client JAR, resource ZIP, or directory containing assets; required for real textures/models')
-    texture_pack: StringProperty(name='Texture pack ZIP / folder', subtype='FILE_PATH', description='Optional pack layered over the matching client JAR; missing assets fall back to the client')
-    material_scope: EnumProperty(name='Material scope', default='WORLD', items=[('WORLD','All imported worlds','Only MCenv native imported world objects in this scene'),('SELECTED','Selected objects','Only selected native world meshes; shared data is copied before editing')])
-    dimension: EnumProperty(name='Dimension', items=[('OVERWORLD','Overworld',''),('NETHER','Nether',''),('END','The End','')])
-    mode: EnumProperty(name='Geometry', default='TYPES', items=[('TYPES','By block ID + textures','One selectable surface object per block ID and texture set across the entire selection; hidden faces removed'),('CHUNKS','By chunk (legacy)','One surface mesh per chunk; selection is regional, not by block type'),('BLOCKS','Independent blocks','Separate movable object per block; shared model meshes, no hidden-face removal')])
-    min_x: IntProperty(name='Min X', default=0)
-    max_x: IntProperty(name='Max X', default=15)
-    min_y: IntProperty(name='Min Y', default=48, min=-2048, max=2047)
-    max_y: IntProperty(name='Max Y', default=96, min=-2048, max=2047)
-    min_z: IntProperty(name='Min Z', default=0)
-    max_z: IntProperty(name='Max Z', default=15)
-    surface_only: BoolProperty(name='Surface only (keep open caves + water)', default=False,
-        description='Keep a one-block shell around surface-connected air and water, including open caves and seabeds. Remove sealed underground cavities and deep selection cut walls. Set Min Y below the cave floor or seabed')
-    visible_faces_only: BoolProperty(name='Visible faces only', default=False,
-        description='Requires Surface only. Remove the back/underside of the terrain shell and side/bottom selection caps; preserve faces bordering open caves and water. Not camera-dependent; independent blocks will no longer be complete movable cubes')
-    center: BoolProperty(name='Place selection near origin', default=True, description='Preserve Minecraft coordinates as custom properties, avoid floating-point precision loss')
-    object_limit: IntProperty(name='Block object limit', default=10000, min=100, max=50000)
-    face_limit: IntProperty(name='Face limit', default=500000, min=1000, max=2000000)
-    environment: BoolProperty(name='Create / synchronize MCenv environment', default=False)
-    status: StringProperty(default='Choose a world, then set a small import area.')
-    preview_textures: BoolProperty(name='Textured model preview (uses client JAR)', default=True, description='Use local block models and textures; falls back to colored cubes without assets')
-    preview_shading: EnumProperty(name='Textured viewport', default='MATERIAL', items=[('MATERIAL','Material Preview (alpha + tint)','Evaluate material shaders; requires more GPU memory'),('SOLID','Textures (alpha-safe compatibility)','Uses Material Preview: Workbench cannot display Minecraft cutout alpha, tint and layered textures correctly')])
-    start_anchor: EnumProperty(name='Initial center', default='AUTO', items=[('AUTO','Player, otherwise world spawn','Automatic initial location'),('SPAWN','World spawn','Overworld spawn'),('PLAYER','Saved player position','Requires saved position in selected dimension'),('RESPAWN','Player respawn','Bed / respawn anchor saved for the player')])
-    preview_radius: IntProperty(name='Preview radius (chunks)', default=2, min=1, max=6, description='Loads all (2r+1) squared chunks around the center, not the entire saved world')
-    preview_face_limit: IntProperty(name='Preview face budget', default=1000000, min=50000, max=2000000, description='Shared fairly across all requested chunks; over-budget chunks use a labeled surface proxy instead of partial vertical strips')
-    preview_x: IntProperty(name='Center X', default=0)
-    preview_y: IntProperty(name='Center Y', default=64, min=-2048, max=2047)
-    preview_z: IntProperty(name='Center Z', default=0)
-    preview_low: IntProperty(name='Preview Min Y', default=-64, min=-2048, max=2047)
-    preview_high: IntProperty(name='Preview Max Y', default=319, min=-2048, max=2047)
-    preview_selecting: BoolProperty(default=False, options={'SKIP_SAVE'})
-    tint_grass: FloatVectorProperty(size=3, default=(1,1,1), options={'HIDDEN'})
-    tint_foliage: FloatVectorProperty(size=3, default=(1,1,1), options={'HIDDEN'})
-    tint_water: FloatVectorProperty(size=3, default=(1,1,1), options={'HIDDEN'})
-    tint_spruce: FloatVectorProperty(size=3, default=(1,1,1), options={'HIDDEN'})
-    tint_birch: FloatVectorProperty(size=3, default=(1,1,1), options={'HIDDEN'})
-    tint_dry_foliage: FloatVectorProperty(size=3, default=(1,1,1), options={'HIDDEN'})
+    folder: StringProperty(
+        name="World folder",
+        subtype="DIR_PATH",
+        description="Java save containing level.dat; overrides the list when non-empty",
+    )
+    resources: StringProperty(
+        name="Client JAR / resources",
+        subtype="FILE_PATH",
+        description="Local Minecraft client JAR, resource ZIP, or directory containing assets; required for real textures/models",
+    )
+    texture_pack: StringProperty(
+        name="Texture pack ZIP / folder",
+        subtype="FILE_PATH",
+        description="Optional pack layered over the matching client JAR; missing assets fall back to the client",
+    )
+    definitions_revision: IntProperty(default=0, options={"HIDDEN", "SKIP_SAVE"})
+    registry_report: StringProperty(
+        name="Block definitions",
+        subtype="FILE_PATH",
+        description="Optional local reports/blocks.json, mcmeta summary or MCenv definitions; overrides bundled/cached defaults for this client version",
+    )
+    material_scope: EnumProperty(
+        name="Material scope",
+        default="WORLD",
+        items=[
+            (
+                "WORLD",
+                "All imported worlds",
+                "Only MCenv native imported world objects in this scene",
+            ),
+            (
+                "SELECTED",
+                "Selected objects",
+                "Only selected native world meshes; shared data is copied before editing",
+            ),
+        ],
+    )
+    dimension: EnumProperty(
+        name="Dimension",
+        items=[
+            ("OVERWORLD", "Overworld", ""),
+            ("NETHER", "Nether", ""),
+            ("END", "The End", ""),
+        ],
+    )
+    mode: EnumProperty(
+        name="Geometry",
+        default="TYPES",
+        items=[
+            (
+                "TYPES",
+                "By block ID + textures",
+                "One selectable surface object per block ID and texture set across the entire selection; hidden faces removed",
+            ),
+            (
+                "CHUNKS",
+                "By chunk (legacy)",
+                "One surface mesh per chunk; selection is regional, not by block type",
+            ),
+            (
+                "BLOCKS",
+                "Independent blocks",
+                "Separate movable object per block; shared model meshes, no hidden-face removal",
+            ),
+        ],
+    )
+    min_x: IntProperty(name="Min X", default=0)
+    max_x: IntProperty(name="Max X", default=15)
+    min_y: IntProperty(name="Min Y", default=48, min=-2048, max=2047)
+    max_y: IntProperty(name="Max Y", default=96, min=-2048, max=2047)
+    min_z: IntProperty(name="Min Z", default=0)
+    max_z: IntProperty(name="Max Z", default=15)
+    surface_only: BoolProperty(
+        name="Surface only (keep open caves + water)",
+        default=False,
+        description="Keep a one-block shell around surface-connected air and water, including open caves and seabeds. Remove sealed underground cavities and deep selection cut walls. Set Min Y below the cave floor or seabed",
+    )
+    visible_faces_only: BoolProperty(
+        name="Visible faces only",
+        default=False,
+        description="Requires Surface only. Remove the back/underside of the terrain shell and side/bottom selection caps; preserve faces bordering open caves and water. Not camera-dependent; independent blocks will no longer be complete movable cubes",
+    )
+    center: BoolProperty(
+        name="Place selection near origin",
+        default=True,
+        description="Preserve Minecraft coordinates as custom properties, avoid floating-point precision loss",
+    )
+    object_limit: IntProperty(
+        name="Block object limit", default=10000, min=100, max=50000
+    )
+    face_limit: IntProperty(name="Face limit", default=500000, min=1000, max=2000000)
+    environment: BoolProperty(
+        name="Create / synchronize MCenv environment", default=False
+    )
+    status: StringProperty(default="Choose a world, then set a small import area.")
+    preview_textures: BoolProperty(
+        name="Textured model preview (uses client JAR)",
+        default=True,
+        description="Use local block models and textures; falls back to colored cubes without assets",
+    )
+    preview_shading: EnumProperty(
+        name="Textured viewport",
+        default="MATERIAL",
+        items=[
+            (
+                "MATERIAL",
+                "Material Preview (alpha + tint)",
+                "Evaluate material shaders; requires more GPU memory",
+            ),
+            (
+                "SOLID",
+                "Textures (alpha-safe compatibility)",
+                "Uses Material Preview: Workbench cannot display Minecraft cutout alpha, tint and layered textures correctly",
+            ),
+        ],
+    )
+    start_anchor: EnumProperty(
+        name="Initial center",
+        default="AUTO",
+        items=[
+            ("AUTO", "Player, otherwise world spawn", "Automatic initial location"),
+            ("SPAWN", "World spawn", "Overworld spawn"),
+            (
+                "PLAYER",
+                "Saved player position",
+                "Requires saved position in selected dimension",
+            ),
+            ("RESPAWN", "Player respawn", "Bed / respawn anchor saved for the player"),
+        ],
+    )
+    preview_radius: IntProperty(
+        name="Preview radius (chunks)",
+        default=2,
+        min=1,
+        max=6,
+        description="Loads all (2r+1) squared chunks around the center, not the entire saved world",
+    )
+    preview_face_limit: IntProperty(
+        name="Preview face budget",
+        default=1000000,
+        min=50000,
+        max=2000000,
+        description="Shared fairly across all requested chunks; over-budget chunks use a labeled surface proxy instead of partial vertical strips",
+    )
+    preview_x: IntProperty(name="Center X", default=0)
+    preview_y: IntProperty(name="Center Y", default=64, min=-2048, max=2047)
+    preview_z: IntProperty(name="Center Z", default=0)
+    preview_low: IntProperty(name="Preview Min Y", default=-64, min=-2048, max=2047)
+    preview_high: IntProperty(name="Preview Max Y", default=319, min=-2048, max=2047)
+    preview_selecting: BoolProperty(default=False, options={"SKIP_SAVE"})
+    tint_grass: FloatVectorProperty(size=3, default=(1, 1, 1), options={"HIDDEN"})
+    tint_foliage: FloatVectorProperty(size=3, default=(1, 1, 1), options={"HIDDEN"})
+    tint_water: FloatVectorProperty(size=3, default=(1, 1, 1), options={"HIDDEN"})
+    tint_spruce: FloatVectorProperty(size=3, default=(1, 1, 1), options={"HIDDEN"})
+    tint_birch: FloatVectorProperty(size=3, default=(1, 1, 1), options={"HIDDEN"})
+    tint_dry_foliage: FloatVectorProperty(size=3, default=(1, 1, 1), options={"HIDDEN"})
 
 
 def sync_native_tints(scene):
     """Resolve the original environment biome once, not once per block/material."""
-    if not hasattr(scene, 'mcenv_world') or not hasattr(scene, 'mc_env'):
+    if not hasattr(scene, "mcenv_world") or not hasattr(scene, "mc_env"):
         return
     from .engine import biome_color
-    for kind in ('grass','foliage','water','spruce','birch','dry_foliage'):
+
+    for kind in ("grass", "foliage", "water", "spruce", "birch", "dry_foliage"):
         value = biome_color(scene.mc_env, kind.upper())
-        current = getattr(scene.mcenv_world, 'tint_' + kind)
+        current = getattr(scene.mcenv_world, "tint_" + kind)
         if any(abs(current[i] - value[i]) > 1e-6 for i in range(3)):
-            setattr(scene.mcenv_world, 'tint_' + kind, value)
+            setattr(scene.mcenv_world, "tint_" + kind, value)
 
 
 class MCENV_UL_worlds(bpy.types.UIList):
-    def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
-        layout.label(text=item.label, icon='ERROR' if item.error else 'WORLD_DATA')
+    def draw_item(
+        self, context, layout, data, item, icon, active_data, active_propname, index
+    ):
+        layout.label(text=item.label, icon="ERROR" if item.error else "WORLD_DATA")
 
 
 def selected_path(settings):
@@ -92,13 +242,15 @@ def selected_path(settings):
         return Path(bpy.path.abspath(settings.folder)).expanduser()
     if settings.worlds and 0 <= settings.selected < len(settings.worlds):
         return Path(settings.worlds[settings.selected].path)
-    raise WorldError('Select a world or choose its folder manually')
+    raise WorldError("Select a world or choose its folder manually")
 
 
 class MCENV_OT_scan_worlds(bpy.types.Operator):
-    bl_idname = 'mcenv.scan_worlds'
-    bl_label = 'Refresh saves'
-    bl_description = 'Read level.dat metadata from the saves folder; never modify the save'
+    bl_idname = "mcenv.scan_worlds"
+    bl_label = "Refresh saves"
+    bl_description = (
+        "Find Java saves in vanilla or Prism/MultiMC instances; never modify a save"
+    )
 
     def execute(self, context):
         s = context.scene.mcenv_world
@@ -109,79 +261,218 @@ class MCENV_OT_scan_worlds(bpy.types.Operator):
                 item = s.worlds.add()
                 item.path, item.label, item.error = path, label, error
             s.selected = 0
-            s.status = '%d Java saves found. Manual World folder overrides the list.' % len(entries)
-            self.report({'INFO'}, s.status)
-            return {'FINISHED'}
+            s.status = (
+                "%d Java saves found. Manual World folder overrides the list."
+                % len(entries)
+            )
+            self.report({"INFO"}, s.status)
+            return {"FINISHED"}
         except (OSError, ValueError) as exc:
-            self.report({'ERROR'}, str(exc))
-            return {'CANCELLED'}
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
 
 
 class MCENV_OT_find_world_resources(bpy.types.Operator):
-    bl_idname = 'mcenv.find_world_resources'
-    bl_label = 'Find matching client JAR'
-    bl_description = 'Find the installed vanilla client JAR matching level.dat Version.Name; no downloads'
+    bl_idname = "mcenv.find_world_resources"
+    bl_label = "Find matching client JAR"
+    bl_description = "Find the exact installed client JAR in vanilla versions or Prism/MultiMC shared libraries; no downloads"
 
     def execute(self, context):
         from .world_data import read_level
+
         s = context.scene.mcenv_world
         try:
-            info = read_level(selected_path(s) / 'level.dat')
-            version = str(info.get('Version', {}).get('Name', ''))
-            if not version or any(c in version for c in ('/', '\\', ':')) or version in ('.', '..'):
-                raise WorldError('World has no usable version name; choose its client JAR manually')
-            path = minecraft_home() / 'versions' / version / (version + '.jar')
-            if not path.is_file():
-                raise WorldError('Matching client JAR not installed at ' + str(path) + '. Choose the correct JAR manually.')
+            info = read_level(selected_path(s) / "level.dat")
+            path = find_client_jar(selected_path(s), info, bpy.path.abspath(s.saves))
+            if path is None:
+                raise WorldError(
+                    "Matching client JAR not found in vanilla or launcher libraries. Run this version once in your launcher, or select its client JAR manually."
+                )
             s.resources = str(path)
-            self.report({'INFO'}, 'Using local Minecraft ' + version + ' assets')
-            return {'FINISHED'}
+            s.status = "Using local client: " + path.name
+            self.report({"INFO"}, s.status)
+            return {"FINISHED"}
         except (OSError, ValueError) as exc:
-            self.report({'ERROR'}, str(exc))
-            return {'CANCELLED'}
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+
+
+def definitions_cache():
+    return Path(bpy.utils.user_resource("CONFIG")) / "mcenv" / "registries"
+
+
+def open_resources(settings, pack=None, info=None):
+    """Shared definitions and layering for import, preview and material rebuilds."""
+    from .registry_data import load_registry, registry_filename
+
+    base = bpy.path.abspath(settings.resources) if settings.resources else ""
+    chosen = settings.texture_pack if pack is None else pack
+    chosen = bpy.path.abspath(chosen) if chosen else base
+    resources = Resources(chosen, base if chosen != base else "")
+    try:
+        if base:
+            version, display = client_version(base)
+        else:
+            identity = resources.json("version.json")
+            version, display = identity.get("id", ""), identity.get("name", "")
+        report = getattr(settings, "registry_report", "")
+        if report:
+            resources.defaults.update(load_registry(bpy.path.abspath(report)))
+        elif version:
+            cached = definitions_cache() / registry_filename(version)
+            if cached.is_file():
+                try:
+                    resources.defaults.update(load_registry(cached))
+                except (OSError, ValueError) as exc:
+                    resources.warnings.add(
+                        "Cached block definitions ignored: " + str(exc)
+                    )
+        resources.asset_version = version
+        if info and version:
+            saved = str(info.get("Version", {}).get("Name", ""))
+            if saved and version_key(saved) not in {
+                version_key(version),
+                version_key(display),
+            }:
+                resources.warnings.add(
+                    "Client version " + version + " differs from saved world " + saved
+                )
+        return resources
+    except Exception:
+        resources.close()
+        raise
+
+
+class MCENV_OT_update_definitions(bpy.types.Operator):
+    bl_idname = "mcenv.update_block_definitions"
+    bl_label = "Update Version Definitions"
+    bl_description = "Download block defaults for the selected client version from the community mcmeta project on GitHub; no game assets are downloaded"
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_props_dialog(
+            self, width=460, confirm_text="Download Definitions"
+        )
+
+    def draw(self, context):
+        self.layout.label(
+            text="Contact raw.githubusercontent.com (misode/mcmeta).", icon="URL"
+        )
+        self.layout.label(
+            text="Download JSON defaults for this exact client version only."
+        )
+        self.layout.label(text="Client textures stay local; saves are never modified.")
+        self.layout.label(
+            text="Offline alternative: select a local reports/blocks.json."
+        )
+
+    def execute(self, context):
+        import urllib.request
+        from .registry_data import registry_defaults, registry_filename, MAX_REGISTRY
+
+        s = context.scene.mcenv_world
+        try:
+            if not getattr(bpy.app, "online_access", True):
+                raise WorldError(
+                    "Online access is disabled in Blender. Use a local block definitions JSON instead."
+                )
+            if not s.resources:
+                raise WorldError("Choose or find the matching client JAR first")
+            version = client_version(bpy.path.abspath(s.resources))[0]
+            filename = registry_filename(version)
+            url = (
+                "https://raw.githubusercontent.com/misode/mcmeta/"
+                + version
+                + "-summary/blocks/data.json"
+            )
+            request = urllib.request.Request(url, headers={"User-Agent": "MCenv/2.2.2"})
+            with urllib.request.urlopen(request, timeout=20) as response:
+                raw = response.read(MAX_REGISTRY + 1)
+            if len(raw) > MAX_REGISTRY:
+                raise WorldError("Block definitions exceed the safety limit")
+            defaults = registry_defaults(json.loads(raw))
+            if len(defaults) < 500:
+                raise WorldError(
+                    "Incomplete vanilla block definitions; previous cache kept"
+                )
+            folder = definitions_cache()
+            folder.mkdir(parents=True, exist_ok=True)
+            target = folder / filename
+            temporary = target.with_suffix(".tmp")
+            temporary.write_text(
+                json.dumps({"blocks": defaults, "version": version, "source": url}),
+                encoding="utf-8",
+            )
+            temporary.replace(target)
+            s.definitions_revision += 1
+            s.status = (
+                "Definitions cached for "
+                + version
+                + "; reimport / reload preview to rebuild geometry."
+            )
+            if s.registry_report:
+                s.status += " Manual definitions still override this cache."
+            self.report({"INFO"}, s.status)
+            return {"FINISHED"}
+        except (OSError, ValueError, zipfile.BadZipFile) as exc:
+            self.report({"ERROR"}, "Definitions not changed: " + str(exc))
+            return {"CANCELLED"}
 
 
 class MCENV_OT_world_spawn(bpy.types.Operator):
-    bl_idname = 'mcenv.world_spawn'
-    bl_label = 'Center selection on world spawn'
-    bl_description = 'Move the current selection to a saved anchor, preserving its size'
-    bl_options = {'REGISTER', 'UNDO'}
-    anchor: EnumProperty(items=[('SPAWN','World spawn',''),('PLAYER','Saved player',''),('RESPAWN','Player respawn','')], default='SPAWN')
+    bl_idname = "mcenv.world_spawn"
+    bl_label = "Center selection on world spawn"
+    bl_description = "Move the current selection to a saved anchor, preserving its size"
+    bl_options = {"REGISTER", "UNDO"}
+    anchor: EnumProperty(
+        items=[
+            ("SPAWN", "World spawn", ""),
+            ("PLAYER", "Saved player", ""),
+            ("RESPAWN", "Player respawn", ""),
+        ],
+        default="SPAWN",
+    )
 
     def execute(self, context):
         from .world_data import read_world_info
         from .preview_data import anchor_position, centered_bounds
+
         s = context.scene.mcenv_world
         try:
             info = read_world_info(selected_path(s))
             point = anchor_position(info, s.dimension, self.anchor)
-            keys = ('min_x','min_y','min_z','max_x','max_y','max_z')
-            bounds = centered_bounds(tuple(getattr(s,k) for k in keys), point)
+            keys = ("min_x", "min_y", "min_z", "max_x", "max_y", "max_z")
+            bounds = centered_bounds(tuple(getattr(s, k) for k in keys), point)
             for key, value in zip(keys, bounds):
                 setattr(s, key, value)
             s.preview_x, s.preview_y, s.preview_z = point
-            s.status = 'Selection centered on %s: %s' % (self.anchor.lower(), point)
-            self.report({'INFO'}, s.status)
-            return {'FINISHED'}
+            s.status = "Selection centered on %s: %s" % (self.anchor.lower(), point)
+            self.report({"INFO"}, s.status)
+            return {"FINISHED"}
         except (OSError, ValueError) as exc:
-            self.report({'ERROR'}, str(exc))
-            return {'CANCELLED'}
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
 
 
 def make_report(title, lines):
-    text = bpy.data.texts.new('MCenv Import Report')
-    text.write(title + '\n\n' + '\n'.join(lines))
+    text = bpy.data.texts.new("MCenv Import Report")
+    text.write(title + "\n\n" + "\n".join(lines))
     return text
 
 
 def world_root(scene):
     """Scene-local common parent for direct-world and OBJ imports."""
-    root = next((col for col in scene.collection.children
-        if col.get('mcenv_world_root') and not col.library), None)
+    root = next(
+        (
+            col
+            for col in scene.collection.children
+            if col.get("mcenv_world_root") and not col.library
+        ),
+        None,
+    )
     created = root is None
     if created:
-        root = bpy.data.collections.new('MCenv World')
-        root['mcenv_world_root'] = True
+        root = bpy.data.collections.new("MCenv World")
+        root["mcenv_world_root"] = True
         scene.collection.children.link(root)
     return root, created
 
@@ -214,21 +505,33 @@ class ImportSession:
     def __init__(self, context):
         self.scene = context.scene
         s = self.scene.mcenv_world
-        self.bounds = (s.min_x,s.min_y,s.min_z,s.max_x,s.max_y,s.max_z)
-        spans = [self.bounds[i+3] - self.bounds[i] + 1 for i in range(3)]
+        self.bounds = (s.min_x, s.min_y, s.min_z, s.max_x, s.max_y, s.max_z)
+        spans = [self.bounds[i + 3] - self.bounds[i] + 1 for i in range(3)]
         if min(spans) <= 0:
-            raise WorldError('Each minimum must be less than or equal to its maximum')
+            raise WorldError("Each minimum must be less than or equal to its maximum")
         if spans[0] * spans[1] * spans[2] > 4000000:
-            raise WorldError('Selection exceeds 4 million cells. Import smaller areas in separate passes.')
-        chunk_count = (s.max_x//16 - s.min_x//16 + 1) * (s.max_z//16 - s.min_z//16 + 1)
+            raise WorldError(
+                "Selection exceeds 4 million cells. Import smaller areas in separate passes."
+            )
+        chunk_count = (s.max_x // 16 - s.min_x // 16 + 1) * (
+            s.max_z // 16 - s.min_z // 16 + 1
+        )
         if chunk_count > 4096:
-            raise WorldError('Selection crosses more than 4096 chunks. Reduce its X/Z extent.')
+            raise WorldError(
+                "Selection crosses more than 4096 chunks. Reduce its X/Z extent."
+            )
         self.path = selected_path(s)
         self.reader = WorldReader(self.path, s.dimension)
         sync_native_tints(self.scene)
-        resources = bpy.path.abspath(s.resources) if s.resources else ''
-        self.resources = Resources(bpy.path.abspath(s.texture_pack) if s.texture_pack else resources, resources if s.texture_pack else '')
-        self.origin = self.bounds[:3] if s.center else (0,0,0)
+        if not s.resources:
+            detected = find_client_jar(
+                self.path, self.reader.info, bpy.path.abspath(s.saves)
+            )
+            if detected:
+                s.resources = str(detected)
+        resources = bpy.path.abspath(s.resources) if s.resources else ""
+        self.resources = open_resources(s, info=self.reader.info)
+        self.origin = self.bounds[:3] if s.center else (0, 0, 0)
         self.mode, self.dimension = s.mode, s.dimension
         self.environment = s.environment
         self.surface_only = s.surface_only
@@ -239,38 +542,52 @@ class ImportSession:
         self.skipped_blocks = 0
         self.object_limit, self.face_limit = s.object_limit, s.face_limit
         self.root_collection, self.created_root = world_root(self.scene)
-        self.collection = bpy.data.collections.new(str(self.reader.info.get('LevelName') or self.path.name))
+        self.collection = bpy.data.collections.new(
+            str(self.reader.info.get("LevelName") or self.path.name)
+        )
         self.root_collection.children.link(self.collection)
-        self.collection['mcenv_source'] = str(self.path)
-        self.collection['mcenv_dimension'] = s.dimension
-        self.collection['mcenv_origin_xyz'] = list(self.origin)
-        self.collection['mcenv_bounds_xyz'] = list(self.bounds)
-        self.collection['mcenv_geometry'] = self.mode
-        self.collection['mcenv_surface_only'] = self.surface_only
-        self.collection['mcenv_visible_faces_only'] = self.visible_faces_only
-        self.collection['mcenv_client'] = resources
-        self.collection['mcenv_texture_pack'] = s.texture_pack
+        self.collection["mcenv_source"] = str(self.path)
+        self.collection["mcenv_dimension"] = s.dimension
+        self.collection["mcenv_origin_xyz"] = list(self.origin)
+        self.collection["mcenv_bounds_xyz"] = list(self.bounds)
+        self.collection["mcenv_geometry"] = self.mode
+        self.collection["mcenv_surface_only"] = self.surface_only
+        self.collection["mcenv_visible_faces_only"] = self.visible_faces_only
+        self.collection["mcenv_client"] = resources
+        self.collection["mcenv_texture_pack"] = s.texture_pack
         self.meshes, self.materials, self.images = [], [], []
         self.material_cache, self.block_meshes, self.image_cache = {}, {}, {}
         self.objects, self.blocks, self.faces = 0, 0, 0
         self.missing_textures = set()
-        self.coords = [(x,z) for z in range(s.min_z//16, s.max_z//16+1) for x in range(s.min_x//16, s.max_x//16+1)]
+        self.coords = [
+            (x, z)
+            for z in range(s.min_z // 16, s.max_z // 16 + 1)
+            for x in range(s.min_x // 16, s.max_x // 16 + 1)
+        ]
         self.finished_chunks = 0
         self.started = time.monotonic()
         self.closed = False
 
     def neighbor(self, pos, direction):
         d = DIRECTIONS[direction]
-        p = tuple(pos[i]+d[i] for i in range(3))
-        if not all(self.bounds[i] <= p[i] <= self.bounds[i+3] for i in range(3)):
+        p = tuple(pos[i] + d[i] for i in range(3))
+        if not all(self.bounds[i] <= p[i] <= self.bounds[i + 3] for i in range(3)):
             return AIR  # Always cap the visible selection boundary.
-        if self.surface is not None and not self.visible_faces_only and not self.surface.keeps(p):
+        if (
+            self.surface is not None
+            and not self.visible_faces_only
+            and not self.surface.keeps(p)
+        ):
             return AIR
         return self.reader.block(*p)
 
     def visible_surfaces(self, pos, state):
-        surfaces = self.resources.surfaces(state, lambda direction: self.neighbor(pos, direction),
-            cull_solid=self.mode != 'BLOCKS' or self.visible_faces_only, position=pos)
+        surfaces = self.resources.surfaces(
+            state,
+            lambda direction: self.neighbor(pos, direction),
+            cull_solid=self.mode != "BLOCKS" or self.visible_faces_only,
+            position=pos,
+        )
         for component, face in surfaces:
             if self.visible_faces_only and self.surface is not None:
                 direction = face[3]
@@ -278,10 +595,19 @@ class ImportSession:
                     # Conservative fallback for models omitting cullface: only
                     # exact outward unit-boundary planes can be flood-filtered.
                     from .world_models import FACE_VERTICES
+
                     points = {tuple(round(v, 6) for v in p) for p in face[0]}
-                    direction = next((d for d, vertices in FACE_VERTICES.items()
-                                      if points == set(vertices)), None)
-                if direction and not self.surface.exposes_face(pos, DIRECTIONS[direction]):
+                    direction = next(
+                        (
+                            d
+                            for d, vertices in FACE_VERTICES.items()
+                            if points == set(vertices)
+                        ),
+                        None,
+                    )
+                if direction and not self.surface.exposes_face(
+                    pos, DIRECTIONS[direction]
+                ):
                     continue
             yield component, face
 
@@ -292,8 +618,13 @@ class ImportSession:
             return self.material_cache[key]
         from .world_materials import prepare_material
         from .world_models import texture_layers
-        label = texture_layers(texture, tint)[0][0].split('/')[-1] if texture else state[0].split(':')[-1] + ' [fallback]'
-        mat = bpy.data.materials.new('MCenv · ' + label + (' tinted' if tint else ''))
+
+        label = (
+            texture_layers(texture, tint)[0][0].split("/")[-1]
+            if texture
+            else state[0].split(":")[-1] + " [fallback]"
+        )
+        mat = bpy.data.materials.new("MCenv · " + label + (" tinted" if tint else ""))
         self.materials.append(mat)
         self.material_cache[key] = mat
         return prepare_material(self, mat, texture, state, tint)
@@ -305,12 +636,16 @@ class ImportSession:
             points, coords, texture, cull, tint = face
             face_indices = []
             for p in points:
-                point = blender_position(tuple(p[i] + pos[i] for i in range(3)), (0,0,0) if local else self.origin)
+                point = blender_position(
+                    tuple(p[i] + pos[i] for i in range(3)),
+                    (0, 0, 0) if local else self.origin,
+                )
                 if point not in vertex_map:
                     vertex_map[point] = len(vertices)
                     vertices.append(point)
                 face_indices.append(vertex_map[point])
-            faces.append(face_indices); uvs.extend(coords)
+            faces.append(face_indices)
+            uvs.extend(coords)
             key = material_key(texture, state, tint)
             if key not in material_map:
                 material_map[key] = len(materials)
@@ -321,13 +656,13 @@ class ImportSession:
         mesh.from_pydata(vertices, [], faces)
         for material in materials:
             mesh.materials.append(material)
-        mesh.polygons.foreach_set('material_index', indices)
-        layer = mesh.uv_layers.new(name='UVMap')
-        layer.data.foreach_set('uv', [component for uv in uvs for component in uv])
+        mesh.polygons.foreach_set("material_index", indices)
+        layer = mesh.uv_layers.new(name="UVMap")
+        layer.data.foreach_set("uv", [component for uv in uvs for component in uv])
         mesh.update()
         return mesh
 
-    def object(self, label, mesh, location=(0,0,0)):
+    def object(self, label, mesh, location=(0, 0, 0)):
         obj = bpy.data.objects.new(label, mesh)
         self.collection.objects.link(obj)
         obj.location = location
@@ -337,13 +672,20 @@ class ImportSession:
     def run(self):
         if self.surface_only:
             from .surface_filter import SurfaceEnvelope, natural_terrain
+
             self.surface = SurfaceEnvelope(self.bounds)
             scanned = 0
             for cx, cz in self.coords:
                 for pos, state in self.reader.blocks(cx, cz, self.bounds):
                     fluid = self.resources.fluid_kind(state)
-                    self.surface.observe(pos, state, fluid=bool(fluid),
-                        opaque=not fluid and not natural_terrain(state[0]) and self.resources.opaque(state))
+                    self.surface.observe(
+                        pos,
+                        state,
+                        fluid=bool(fluid),
+                        opaque=not fluid
+                        and not natural_terrain(state[0])
+                        and self.resources.opaque(state),
+                    )
                     scanned += 1
                     if scanned % 128 == 0:
                         yield
@@ -362,64 +704,85 @@ class ImportSession:
                     continue
                 self.blocks += 1
                 surfaces = self.visible_surfaces(pos, state)
-                if self.mode == 'BLOCKS':
+                if self.mode == "BLOCKS":
                     components = {}
                     for component, face in surfaces:
                         components.setdefault(component, []).append(face)
                     for component, model_faces in components.items():
                         if self.objects >= self.object_limit:
-                            raise WorldError('Block object limit exceeded (including water components); use a smaller selection')
+                            raise WorldError(
+                                "Block object limit exceeded (including water components); use a smaller selection"
+                            )
                         # Solid block instances still share their complete model.
                         # Water meshes share only when the visible-face mask agrees.
                         mesh_key = (component, tuple(model_faces))
                         if mesh_key not in self.block_meshes:
                             self.faces += len(model_faces)
                             if self.faces > self.face_limit:
-                                raise WorldError('Mesh face limit exceeded')
-                            self.block_meshes[mesh_key] = self.build_mesh(component[0],
-                                [((0,0,0),component,face) for face in model_faces], local=True)
-                        obj = self.object(component[0].split(':')[-1], self.block_meshes[mesh_key], blender_position(pos, self.origin))
-                        obj['mcenv_block'] = component[0]
-                        obj['mcenv_state'] = json.dumps(dict(component[1]), sort_keys=True)
-                        obj['mcenv_xyz'] = list(pos)
+                                raise WorldError("Mesh face limit exceeded")
+                            self.block_meshes[mesh_key] = self.build_mesh(
+                                component[0],
+                                [((0, 0, 0), component, face) for face in model_faces],
+                                local=True,
+                            )
+                        obj = self.object(
+                            component[0].split(":")[-1],
+                            self.block_meshes[mesh_key],
+                            blender_position(pos, self.origin),
+                        )
+                        obj["mcenv_block"] = component[0]
+                        obj["mcenv_state"] = json.dumps(
+                            dict(component[1]), sort_keys=True
+                        )
+                        obj["mcenv_xyz"] = list(pos)
                         if component != state:
-                            obj['mcenv_host_block'] = state[0]
+                            obj["mcenv_host_block"] = state[0]
                 else:
                     for component, face in surfaces:
                         self.faces += 1
                         if self.faces > self.face_limit:
-                            raise WorldError('Face limit exceeded; reduce the selected area')
-                        if self.mode == 'TYPES':
+                            raise WorldError(
+                                "Face limit exceeded; reduce the selected area"
+                            )
+                        if self.mode == "TYPES":
                             model_faces = self.resources.faces(component, pos)
                             variant_key = (component, model_faces)
                             if variant_key not in group_keys:
-                                group_keys[variant_key] = block_group_key(component, model_faces)
-                            groups.setdefault(group_keys[variant_key], []).append((pos,component,face))
+                                group_keys[variant_key] = block_group_key(
+                                    component, model_faces
+                                )
+                            groups.setdefault(group_keys[variant_key], []).append(
+                                (pos, component, face)
+                            )
                         else:
-                            records.append((pos,component,face))
+                            records.append((pos, component, face))
                 if self.blocks % 128 == 0:
                     yield
             if records:
-                mesh = self.build_mesh('MCenv Chunk %d %d' % (cx,cz), records)
+                mesh = self.build_mesh("MCenv Chunk %d %d" % (cx, cz), records)
                 obj = self.object(mesh.name, mesh)
-                obj['mcenv_chunk_xz'] = [cx,cz]
+                obj["mcenv_chunk_xz"] = [cx, cz]
             self.finished_chunks += 1
             yield
         while groups:
             key = next(iter(groups))
             records = groups.pop(key)
             block_id, textures = key
-            states = sorted({state for pos,state,face in records})
-            mesh = self.build_mesh('MCenv · ' + block_id.split(':')[-1], records)
+            states = sorted({state for pos, state, face in records})
+            mesh = self.build_mesh("MCenv · " + block_id.split(":")[-1], records)
             obj = self.object(mesh.name, mesh)
-            obj['mcenv_block'] = block_id
-            obj['mcenv_texture_set'] = json.dumps(textures)
-            obj['mcenv_states'] = json.dumps([self.resources.properties(state) for state in states], sort_keys=True)
-            obj['mcenv_grouping'] = 'BLOCK_ID_TEXTURES'
+            obj["mcenv_block"] = block_id
+            obj["mcenv_texture_set"] = json.dumps(textures)
+            obj["mcenv_states"] = json.dumps(
+                [self.resources.properties(state) for state in states], sort_keys=True
+            )
+            obj["mcenv_grouping"] = "BLOCK_ID_TEXTURES"
             del records
             yield
         if not self.objects:
-            raise WorldError('No visible blocks found in the selected area. Check coordinates, height and dimension.')
+            raise WorldError(
+                "No visible blocks found in the selected area. Check coordinates, height and dimension."
+            )
 
     def close(self, rollback=False):
         if self.closed:
@@ -431,9 +794,17 @@ class ImportSession:
             for obj in list(self.collection.objects):
                 bpy.data.objects.remove(obj, do_unlink=True)
             bpy.data.collections.remove(self.collection)
-            if self.created_root and not self.root_collection.children and not self.root_collection.objects:
+            if (
+                self.created_root
+                and not self.root_collection.children
+                and not self.root_collection.objects
+            ):
                 bpy.data.collections.remove(self.root_collection)
-            for collection, values in ((bpy.data.meshes,self.meshes),(bpy.data.materials,self.materials),(bpy.data.images,self.images)):
+            for collection, values in (
+                (bpy.data.meshes, self.meshes),
+                (bpy.data.materials, self.materials),
+                (bpy.data.images, self.images),
+            ):
                 for value in values:
                     if value.users == 0:
                         collection.remove(value)
@@ -445,35 +816,50 @@ class ImportSession:
             self.scene.mc_env.dimension = self.dimension
         # Environment creation can change selection, so apply this last.
         select_import(context, self.root_collection, self.collection)
-        summary = '%d blocks, %d objects, %d mesh faces in %.1fs' % (self.blocks,self.objects,self.faces,time.monotonic()-self.started)
+        summary = "%d blocks, %d objects, %d mesh faces in %.1fs" % (
+            self.blocks,
+            self.objects,
+            self.faces,
+            time.monotonic() - self.started,
+        )
         if self.surface_only:
-            summary += '; %d underground cells omitted' % self.skipped_blocks
-        lines = [summary, 'Surface only: ' + str(self.surface_only),
-                 'Visible faces only: ' + str(self.visible_faces_only),
-                 'Source: ' + str(self.path), 'Dimension: ' + self.dimension,
-                 'Mode: ' + self.mode, 'Bounds: ' + str(self.bounds),
-                 'Minecraft XYZ -> Blender X,-Z,Y; offset: ' + str(self.origin),
-                 'Caveat: basic JSON block models only; not a complete Java renderer.',
-                 'Missing models (cube fallback): %d' % len(self.resources.missing)]
+            summary += "; %d underground cells omitted" % self.skipped_blocks
+        lines = [
+            summary,
+            "Surface only: " + str(self.surface_only),
+            "Visible faces only: " + str(self.visible_faces_only),
+            "Source: " + str(self.path),
+            "Dimension: " + self.dimension,
+            "Mode: " + self.mode,
+            "Bounds: " + str(self.bounds),
+            "Minecraft XYZ -> Blender X,-Z,Y; offset: " + str(self.origin),
+            "Caveat: basic JSON block models only; not a complete Java renderer.",
+            "Missing models (cube fallback): %d" % len(self.resources.missing),
+        ]
         lines.extend(sorted(self.resources.missing))
-        lines.append('Missing textures (magenta): %d' % len(self.missing_textures))
+        lines.append("Missing textures (magenta): %d" % len(self.missing_textures))
         lines.extend(sorted(self.missing_textures))
         lines.extend(sorted(self.resources.warnings))
-        make_report('MCenv direct world import', lines)
+        make_report("MCenv direct world import", lines)
         self.scene.mcenv_world.status = summary
-        if not bpy.app.background and context.area and context.area.type == 'VIEW_3D' and self.images:
-            context.area.spaces.active.shading.type = 'MATERIAL'
+        if (
+            not bpy.app.background
+            and context.area
+            and context.area.type == "VIEW_3D"
+            and self.images
+        ):
+            context.area.spaces.active.shading.type = "MATERIAL"
         self.close()
         return summary
 
 
 class MCENV_OT_import_world(bpy.types.Operator):
-    bl_idname = 'mcenv.import_world'
-    bl_label = 'Import World'
-    bl_description = 'Read Java world directly, using selected XYZ area; Esc cancels and removes partial import'
-    bl_options = {'REGISTER', 'UNDO'}
-    direct_selection: BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'})
-    interactive_import: BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'})
+    bl_idname = "mcenv.import_world"
+    bl_label = "Import World"
+    bl_description = "Read Java world directly, using selected XYZ area; Esc cancels and removes partial import"
+    bl_options = {"REGISTER", "UNDO"}
+    direct_selection: BoolProperty(default=False, options={"HIDDEN", "SKIP_SAVE"})
+    interactive_import: BoolProperty(default=False, options={"HIDDEN", "SKIP_SAVE"})
     _session = None
     _timer = None
     _iterator = None
@@ -481,10 +867,11 @@ class MCENV_OT_import_world(bpy.types.Operator):
     def start(self, context):
         global _ACTIVE
         if _ACTIVE:
-            raise WorldError('Another MCenv world import is already running')
+            raise WorldError("Another MCenv world import is already running")
         from .world_preview import _PREVIEW
+
         if _PREVIEW:
-            raise WorldError('Confirm or cancel the open world preview first')
+            raise WorldError("Confirm or cancel the open world preview first")
         self._session = ImportSession(context)
         self._iterator = self._session.run()
         _ACTIVE = self
@@ -504,26 +891,46 @@ class MCENV_OT_import_world(bpy.types.Operator):
         if self._session:
             self._session.close(rollback=True)
         self.end(context)
-        self.report({'ERROR'}, str(exc))
-        context.scene.mcenv_world.status = 'Import failed: ' + str(exc)
-        make_report('MCenv import failed (partial import removed)', [str(exc), traceback.format_exc()])
-        return {'CANCELLED'}
+        self.report({"ERROR"}, str(exc))
+        context.scene.mcenv_world.status = "Import failed: " + str(exc)
+        make_report(
+            "MCenv import failed (partial import removed)",
+            [str(exc), traceback.format_exc()],
+        )
+        return {"CANCELLED"}
 
     def execute(self, context):
         # Synchronous path for background Blender and repeatable automated tests.
         try:
             self.start(context)
-            if not bpy.app.background and (self.interactive_import or getattr(self, '_interactive', False)):
-                context.window_manager.progress_begin(0, len(self._session.coords) * (2 if self._session.surface_only else 1))
-                self._timer = context.window_manager.event_timer_add(.03, window=context.window)
+            if not bpy.app.background and (
+                self.interactive_import or getattr(self, "_interactive", False)
+            ):
+                context.window_manager.progress_begin(
+                    0,
+                    len(self._session.coords)
+                    * (2 if self._session.surface_only else 1),
+                )
+                self._timer = context.window_manager.event_timer_add(
+                    0.03, window=context.window
+                )
                 context.window_manager.modal_handler_add(self)
-                return {'RUNNING_MODAL'}
+                return {"RUNNING_MODAL"}
             for _ in self._iterator:
                 pass
             summary = self._session.finish(context)
             self.end(context)
-            self.report({'WARNING'} if self._session.resources.missing else {'INFO'}, summary + '; see MCenv Import Report in Text Editor')
-            return {'FINISHED'}
+            self.report(
+                {"WARNING"}
+                if (
+                    self._session.resources.missing
+                    or self._session.missing_textures
+                    or self._session.resources.warnings
+                )
+                else {"INFO"},
+                summary + "; see MCenv Import Report in Text Editor",
+            )
+            return {"FINISHED"}
         except Exception as exc:
             return self.fail(context, exc)
 
@@ -531,36 +938,56 @@ class MCENV_OT_import_world(bpy.types.Operator):
         if bpy.app.background:
             return self.execute(context)
         if not self.direct_selection:
-            return bpy.ops.mcenv.world_browser('INVOKE_DEFAULT')
+            return bpy.ops.mcenv.world_browser("INVOKE_DEFAULT")
         s = context.scene.mcenv_world
         self._interactive = True
-        self.warning = ('Independent blocks can be expensive. ' if s.mode == 'BLOCKS' else '') + ('No resources selected: cube-only magenta preview.' if not s.resources else 'Basic JSON models; unsupported blocks use cube fallback.')
+        self.warning = (
+            "Independent blocks can be expensive. " if s.mode == "BLOCKS" else ""
+        ) + (
+            "No resources selected: cube-only magenta preview."
+            if not s.resources
+            else "Basic JSON models; unsupported blocks use cube fallback."
+        )
         return context.window_manager.invoke_props_dialog(self, width=480)
 
     def draw(self, context):
-        self.layout.label(text='Import selected area; the save is read-only.')
-        self.layout.label(text=getattr(self,'warning',''), icon='INFO')
-        self.layout.label(text='Esc cancels interactive import and removes partial geometry.')
+        self.layout.label(text="Import selected area; the save is read-only.")
+        self.layout.label(text=getattr(self, "warning", ""), icon="INFO")
+        self.layout.label(
+            text="Esc cancels interactive import and removes partial geometry."
+        )
 
     def modal(self, context, event):
-        if event.type == 'ESC' or context.scene != self._session.scene:
+        if event.type == "ESC" or context.scene != self._session.scene:
             self._session.close(rollback=True)
             self.end(context)
-            self._session.scene.mcenv_world.status = 'Import cancelled; partial import removed.'
-            return {'CANCELLED'}
-        if event.type != 'TIMER':
-            return {'PASS_THROUGH'}
+            self._session.scene.mcenv_world.status = (
+                "Import cancelled; partial import removed."
+            )
+            return {"CANCELLED"}
+        if event.type != "TIMER":
+            return {"PASS_THROUGH"}
         try:
-            until = time.monotonic() + .012
+            until = time.monotonic() + 0.012
             while time.monotonic() < until:
                 next(self._iterator)
             session = self._session
             if not session.surface_ready:
                 context.window_manager.progress_update(session.surface_chunks)
-                status = 'Analyzing surface %d/%d chunks · Esc to cancel' % (session.surface_chunks,len(session.coords))
+                status = "Analyzing surface %d/%d chunks · Esc to cancel" % (
+                    session.surface_chunks,
+                    len(session.coords),
+                )
             else:
-                context.window_manager.progress_update(session.finished_chunks + (len(session.coords) if session.surface_only else 0))
-                status = 'Importing %d/%d chunks · %d blocks · Esc to cancel' % (session.finished_chunks,len(session.coords),session.blocks)
+                context.window_manager.progress_update(
+                    session.finished_chunks
+                    + (len(session.coords) if session.surface_only else 0)
+                )
+                status = "Importing %d/%d chunks · %d blocks · Esc to cancel" % (
+                    session.finished_chunks,
+                    len(session.coords),
+                    session.blocks,
+                )
             session.scene.mcenv_world.status = status
             if context.area:
                 context.area.header_text_set(status)
@@ -571,11 +998,20 @@ class MCENV_OT_import_world(bpy.types.Operator):
             except Exception as exc:
                 return self.fail(context, exc)
             self.end(context)
-            self.report({'WARNING'} if self._session.resources.missing else {'INFO'}, summary + '; see MCenv Import Report')
-            return {'FINISHED'}
+            self.report(
+                {"WARNING"}
+                if (
+                    self._session.resources.missing
+                    or self._session.missing_textures
+                    or self._session.resources.warnings
+                )
+                else {"INFO"},
+                summary + "; see MCenv Import Report",
+            )
+            return {"FINISHED"}
         except Exception as exc:
             return self.fail(context, exc)
-        return {'RUNNING_MODAL'}
+        return {"RUNNING_MODAL"}
 
     def cancel(self, context):
         if self._session and not self._session.closed:
@@ -591,41 +1027,85 @@ def apply_world_materials(context, pack=None):
     """
     from types import SimpleNamespace
     from .world_models import texture_layers, resource_path
+
     s = context.scene.mcenv_world
-    base = bpy.path.abspath(s.resources) if s.resources else ''
-    chosen = (s.texture_pack if pack is None else pack)
+    base = bpy.path.abspath(s.resources) if s.resources else ""
+    chosen = s.texture_pack if pack is None else pack
     chosen = bpy.path.abspath(chosen) if chosen else base
     if not chosen:
-        raise WorldError('Choose the matching client JAR or a resource pack first.')
-    objects = list(context.selected_objects if s.material_scope == 'SELECTED' else context.scene.objects)
-    objects = [o for o in objects if o.type == 'MESH' and not o.library and not o.override_library
-               and not o.data.library and len(o.users_scene) <= 1
-               and any(slot.material and slot.material.get('mcenv_native') for slot in o.material_slots)]
-    if any(r.object in objects for r in context.scene.mcenv_wireframe.objects if r.object):
-        raise WorldError('Remove wireframes from this scope before rebuilding materials, then add them again.')
+        raise WorldError("Choose the matching client JAR or a resource pack first.")
+    objects = list(
+        context.selected_objects
+        if s.material_scope == "SELECTED"
+        else context.scene.objects
+    )
+    objects = [
+        o
+        for o in objects
+        if o.type == "MESH"
+        and not o.library
+        and not o.override_library
+        and not o.data.library
+        and len(o.users_scene) <= 1
+        and any(
+            slot.material and slot.material.get("mcenv_native")
+            for slot in o.material_slots
+        )
+    ]
+    if any(
+        r.object in objects for r in context.scene.mcenv_wireframe.objects if r.object
+    ):
+        raise WorldError(
+            "Remove wireframes from this scope before rebuilding materials, then add them again."
+        )
     if not objects:
-        raise WorldError('No native MCenv world meshes in this scope. Import a world first.')
-    resources = Resources(chosen, base if chosen != base else '')
-    owner = SimpleNamespace(scene=context.scene, resources=resources, materials=[], images=[],
-                            material_cache={}, image_cache={}, missing_textures=set())
+        raise WorldError(
+            "No native MCenv world meshes in this scope. Import a world first."
+        )
+    resources = open_resources(s, pack=chosen)
+    owner = SimpleNamespace(
+        scene=context.scene,
+        resources=resources,
+        materials=[],
+        images=[],
+        material_cache={},
+        image_cache={},
+        missing_textures=set(),
+    )
     replacements, skipped = {}, []
     try:
         sync_native_tints(context.scene)
-        materials = {slot.material for o in objects for slot in o.material_slots
-                     if slot.material and slot.material.get('mcenv_native')}
+        materials = {
+            slot.material
+            for o in objects
+            for slot in o.material_slots
+            if slot.material and slot.material.get("mcenv_native")
+        }
         for old in materials:
-            texture = old.get('mcenv_texture', '')
-            tint = bool(old.get('mcenv_tint', ' tinted' in old.name))
-            missing = [t for t, _ in texture_layers(texture, tint)
-                       if not t or not resources.read(resource_path(t, 'textures', '.png'))]
+            texture = old.get("mcenv_texture", "")
+            tint = bool(old.get("mcenv_tint", " tinted" in old.name))
+            missing = [
+                t
+                for t, _ in texture_layers(texture, tint)
+                if not t or not resources.read(resource_path(t, "textures", ".png"))
+            ]
             if missing:
                 skipped.append(old.name)
                 continue  # Keep the existing packed material, not a magenta replacement.
-            state = (old['mcenv_block'], tuple(sorted(json.loads(old.get('mcenv_state', '{}')).items())))
+            state = (
+                old["mcenv_block"],
+                tuple(sorted(json.loads(old.get("mcenv_state", "{}")).items())),
+            )
             replacements[old] = ImportSession.material(owner, texture, state, tint)
         if not replacements:
-            raise WorldError('No matching textures found. Existing materials were left unchanged.')
-        targets = {o for o in objects if any(slot.material in replacements for slot in o.material_slots)}
+            raise WorldError(
+                "No matching textures found. Existing materials were left unchanged."
+            )
+        targets = {
+            o
+            for o in objects
+            if any(slot.material in replacements for slot in o.material_slots)
+        }
         # Resolve all potentially shared mesh copies before assigning any slots.
         for obj in targets:
             if obj.data.users > 1:
@@ -635,19 +1115,35 @@ def apply_world_materials(context, pack=None):
                 if slot.material in replacements:
                     slot.material = replacements[slot.material]
         # Repeated preparation must not accumulate orphaned packed textures.
-        old_images = {n.image for old in replacements if old.node_tree
-                      for n in old.node_tree.nodes if n.type == 'TEX_IMAGE' and n.image}
+        old_images = {
+            n.image
+            for old in replacements
+            if old.node_tree
+            for n in old.node_tree.nodes
+            if n.type == "TEX_IMAGE" and n.image
+        }
         for old in replacements:
             if old.users == 0 and not old.use_fake_user:
                 bpy.data.materials.remove(old)
         for image in old_images:
             if image.users == 0 and not image.use_fake_user:
                 bpy.data.images.remove(image)
-        s.status = '%d materials applied on %d objects; %d kept (missing source textures).' % (len(replacements),len(targets),len(skipped))
-        make_report('MCenv material preparation / texture pack', [s.status, 'Source: ' + chosen,
-                    'Client fallback: ' + base, 'Scope: ' + s.material_scope,
-                    'Geometry/UVs unchanged. Model-changing packs require a new import.',
-                    'Kept materials:'] + skipped)
+        s.status = (
+            "%d materials applied on %d objects; %d kept (missing source textures)."
+            % (len(replacements), len(targets), len(skipped))
+        )
+        make_report(
+            "MCenv material preparation / texture pack",
+            [
+                s.status,
+                "Source: " + chosen,
+                "Client fallback: " + base,
+                "Scope: " + s.material_scope,
+                "Geometry/UVs unchanged. Model-changing packs require a new import.",
+                "Kept materials:",
+            ]
+            + skipped,
+        )
         return len(replacements)
     except Exception:
         for mat in owner.materials:
@@ -662,59 +1158,71 @@ def apply_world_materials(context, pack=None):
 
 
 class MCENV_OT_apply_world_materials(bpy.types.Operator):
-    bl_idname = 'mcenv.apply_world_materials'
-    bl_label = 'Apply Materials'
-    bl_description = 'Rebuild native MCenv shaders: nearest textures, cutout alpha, biome tint and grass layering'
-    bl_options = {'REGISTER', 'UNDO'}
+    bl_idname = "mcenv.apply_world_materials"
+    bl_label = "Apply Materials"
+    bl_description = "Rebuild native MCenv shaders: nearest textures, cutout alpha, biome tint and grass layering"
+    bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context):
         try:
             apply_world_materials(context)
-            if context.area and context.area.type == 'VIEW_3D':
-                context.area.spaces.active.shading.type = 'MATERIAL'
-            self.report({'INFO'}, context.scene.mcenv_world.status)
-            return {'FINISHED'}
+            if context.area and context.area.type == "VIEW_3D":
+                context.area.spaces.active.shading.type = "MATERIAL"
+            self.report({"INFO"}, context.scene.mcenv_world.status)
+            return {"FINISHED"}
         except Exception as exc:
-            self.report({'ERROR'}, str(exc))
-            return {'CANCELLED'}
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
 
 
 class MCENV_OT_swap_texture_pack(bpy.types.Operator, ImportHelper):
-    bl_idname = 'mcenv.swap_texture_pack'
-    bl_label = 'Swap Texture Pack'
-    bl_description = 'Choose a resource ZIP / client JAR, replace native world textures and prepare shaders'
-    bl_options = {'REGISTER', 'UNDO'}
-    filter_glob: StringProperty(default='*.zip;*.jar', options={'HIDDEN'})
+    bl_idname = "mcenv.swap_texture_pack"
+    bl_label = "Swap Texture Pack"
+    bl_description = "Choose a resource ZIP / client JAR, replace native world textures and prepare shaders"
+    bl_options = {"REGISTER", "UNDO"}
+    filter_glob: StringProperty(default="*.zip;*.jar", options={"HIDDEN"})
 
     def execute(self, context):
         try:
             apply_world_materials(context, self.filepath)
             context.scene.mcenv_world.texture_pack = self.filepath
-            if context.area and context.area.type == 'VIEW_3D':
-                context.area.spaces.active.shading.type = 'MATERIAL'
-            self.report({'INFO'}, context.scene.mcenv_world.status)
-            return {'FINISHED'}
+            if context.area and context.area.type == "VIEW_3D":
+                context.area.spaces.active.shading.type = "MATERIAL"
+            self.report({"INFO"}, context.scene.mcenv_world.status)
+            return {"FINISHED"}
         except Exception as exc:
-            self.report({'ERROR'}, str(exc))
-            return {'CANCELLED'}
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
 
 
 class MCENV_OT_import_world_obj(bpy.types.Operator, ImportHelper):
-    bl_idname = 'mcenv.import_world_obj'
-    bl_label = 'Import Mineways / OBJ'
-    bl_description = 'Import OBJ + MTL + textures without MCprep; OBJ does not retain original block identities'
-    bl_options = {'REGISTER', 'UNDO'}
-    filename_ext = '.obj'
-    filter_glob: StringProperty(default='*.obj', options={'HIDDEN'})
-    forward_axis: EnumProperty(name='Forward', items=[(v,v,'') for v in ('X','Y','Z','NEGATIVE_X','NEGATIVE_Y','NEGATIVE_Z')], default='NEGATIVE_Z')
-    up_axis: EnumProperty(name='Up', items=[(v,v,'') for v in ('X','Y','Z')], default='Y')
-    nearest: BoolProperty(name='Pixel-sharp textures', default=True)
+    bl_idname = "mcenv.import_world_obj"
+    bl_label = "Import Mineways / OBJ"
+    bl_description = "Import OBJ + MTL + textures without MCprep; OBJ does not retain original block identities"
+    bl_options = {"REGISTER", "UNDO"}
+    filename_ext = ".obj"
+    filter_glob: StringProperty(default="*.obj", options={"HIDDEN"})
+    forward_axis: EnumProperty(
+        name="Forward",
+        items=[
+            (v, v, "")
+            for v in ("X", "Y", "Z", "NEGATIVE_X", "NEGATIVE_Y", "NEGATIVE_Z")
+        ],
+        default="NEGATIVE_Z",
+    )
+    up_axis: EnumProperty(
+        name="Up", items=[(v, v, "") for v in ("X", "Y", "Z")], default="Y"
+    )
+    nearest: BoolProperty(name="Pixel-sharp textures", default=True)
 
     def draw(self, context):
-        self.layout.prop(self,'forward_axis'); self.layout.prop(self,'up_axis')
-        self.layout.prop(self,'nearest')
-        self.layout.label(text='Keep OBJ, MTL and texture files together.')
-        self.layout.label(text='Original per-block objects require direct world import.')
+        self.layout.prop(self, "forward_axis")
+        self.layout.prop(self, "up_axis")
+        self.layout.prop(self, "nearest")
+        self.layout.label(text="Keep OBJ, MTL and texture files together.")
+        self.layout.label(
+            text="Original per-block objects require direct world import."
+        )
 
     def execute(self, context):
         before = set(bpy.data.objects)
@@ -722,42 +1230,69 @@ class MCENV_OT_import_world_obj(bpy.types.Operator, ImportHelper):
         created_root = False
         try:
             if not Path(self.filepath).is_file():
-                raise WorldError('OBJ file not found')
-            result = bpy.ops.wm.obj_import(filepath=self.filepath, forward_axis=self.forward_axis, up_axis=self.up_axis)
-            if 'FINISHED' not in result:
-                raise WorldError('Blender OBJ import did not finish')
+                raise WorldError("OBJ file not found")
+            result = bpy.ops.wm.obj_import(
+                filepath=self.filepath,
+                forward_axis=self.forward_axis,
+                up_axis=self.up_axis,
+            )
+            if "FINISHED" not in result:
+                raise WorldError("Blender OBJ import did not finish")
             objects = set(bpy.data.objects) - before
             if not objects:
-                raise WorldError('OBJ contains no objects')
+                raise WorldError("OBJ contains no objects")
             root, created_root = world_root(context.scene)
             collection = bpy.data.collections.new(Path(self.filepath).stem)
             root.children.link(collection)
-            collection['mcenv_source'] = self.filepath
+            collection["mcenv_source"] = self.filepath
             for obj in objects:
                 for owner in list(obj.users_collection):
                     owner.objects.unlink(obj)
                 collection.objects.link(obj)
-                obj['mcenv_import_source'] = 'OBJ'
+                obj["mcenv_import_source"] = "OBJ"
                 for slot in obj.material_slots:
                     mat = slot.material
                     if self.nearest and mat and mat.use_nodes:
                         for node in mat.node_tree.nodes:
-                            if node.type == 'TEX_IMAGE':
-                                node.interpolation = 'Closest'
-            with open(self.filepath, encoding='utf-8', errors='replace') as handle:
+                            if node.type == "TEX_IMAGE":
+                                node.interpolation = "Closest"
+            with open(self.filepath, encoding="utf-8", errors="replace") as handle:
                 header = handle.read(8192)
-            exporter = 'Mineways' if 'mineways' in header.lower() else 'Generic OBJ'
-            missing = sorted({node.image.filepath for obj in objects for slot in obj.material_slots
-                if slot.material and slot.material.use_nodes for node in slot.material.node_tree.nodes
-                if node.type == 'TEX_IMAGE' and node.image and not node.image.packed_file
-                and not Path(bpy.path.abspath(node.image.filepath, library=node.image.library)).is_file()})
-            make_report('MCenv OBJ import', ['Exporter hint: ' + exporter, '%d objects' % len(objects),
-                'UVs, MTL and material assignments are handled by Blender native OBJ importer.',
-                'No per-block reconstruction or automatic MCprep material preparation.',
-                'Missing images: ' + str(len(missing))] + missing)
+            exporter = "Mineways" if "mineways" in header.lower() else "Generic OBJ"
+            missing = sorted(
+                {
+                    node.image.filepath
+                    for obj in objects
+                    for slot in obj.material_slots
+                    if slot.material and slot.material.use_nodes
+                    for node in slot.material.node_tree.nodes
+                    if node.type == "TEX_IMAGE"
+                    and node.image
+                    and not node.image.packed_file
+                    and not Path(
+                        bpy.path.abspath(
+                            node.image.filepath, library=node.image.library
+                        )
+                    ).is_file()
+                }
+            )
+            make_report(
+                "MCenv OBJ import",
+                [
+                    "Exporter hint: " + exporter,
+                    "%d objects" % len(objects),
+                    "UVs, MTL and material assignments are handled by Blender native OBJ importer.",
+                    "No per-block reconstruction or automatic MCprep material preparation.",
+                    "Missing images: " + str(len(missing)),
+                ]
+                + missing,
+            )
             select_import(context, root, collection)
-            self.report({'WARNING'} if missing else {'INFO'}, '%d objects imported. See MCenv Import Report.' % len(objects))
-            return {'FINISHED'}
+            self.report(
+                {"WARNING"} if missing else {"INFO"},
+                "%d objects imported. See MCenv Import Report." % len(objects),
+            )
+            return {"FINISHED"}
         except Exception as exc:
             for obj in set(bpy.data.objects) - before:
                 bpy.data.objects.remove(obj, do_unlink=True)
@@ -765,103 +1300,176 @@ class MCENV_OT_import_world_obj(bpy.types.Operator, ImportHelper):
                 bpy.data.collections.remove(collection)
             if created_root and root and not root.children and not root.objects:
                 bpy.data.collections.remove(root)
-            self.report({'ERROR'}, str(exc))
-            return {'CANCELLED'}
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+
+
+def panel_body(layout, identifier, title, default_closed=False):
+    header, body = layout.panel(identifier, default_closed=default_closed)
+    header.label(text=title)
+    return body
+
+
+def draw_resource_settings(layout, s):
+    layout.prop(s, "resources")
+    layout.operator(
+        "mcenv.find_world_resources", text="Find Matching Client", icon="VIEWZOOM"
+    )
+    layout.prop(s, "texture_pack")
+    if not s.resources:
+        layout.label(text="No client: fallback geometry only.", icon="ERROR")
+    layout.separator()
+    layout.prop(s, "registry_report", text="Definitions JSON")
+    layout.operator(
+        "mcenv.update_block_definitions",
+        text="Update Version Definitions",
+        icon="FILE_REFRESH",
+    )
+
+
+def draw_bounds(layout, s):
+    # Labelled rows keep each axis readable even in a narrow N-panel.
+    for axis in "xyz":
+        row = layout.row(align=True)
+        row.use_property_split = False
+        row.label(text=axis.upper())
+        row.prop(s, "min_" + axis, text="Min")
+        row.prop(s, "max_" + axis, text="Max")
+
+
+def draw_geometry_settings(layout, s):
+    layout.prop(s, "mode")
+    layout.prop(s, "surface_only", text="Surface Only")
+    row = layout.row()
+    row.enabled = s.surface_only
+    row.prop(s, "visible_faces_only", text="Visible Faces Only")
+    if s.surface_only:
+        layout.label(text="Place Min Y below cave floors.", icon="INFO")
+    layout.prop(s, "center", text="Center at Origin")
+    if s.mode == "BLOCKS":
+        layout.prop(s, "object_limit")
+    layout.prop(s, "face_limit")
+    layout.prop(s, "environment", text="Sync Environment")
 
 
 class MCENV_PT_sidebar(bpy.types.Panel):
-    bl_label = 'Import World'
-    bl_idname = 'MCENV_PT_sidebar'
-    bl_space_type = 'VIEW_3D'
-    bl_region_type = 'UI'
-    bl_category = 'MCenv'
+    bl_label = "Import World"
+    bl_idname = "MCENV_PT_sidebar"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "MCenv"
     bl_order = 0
 
     @classmethod
     def poll(cls, context):
-        return context.scene is not None and not context.scene.get('mcenv_preview_scene')
+        return context.scene is not None and not context.scene.get(
+            "mcenv_preview_scene"
+        )
 
     def draw(self, context):
         layout = self.layout
         s = context.scene.mcenv_world
         from .world_preview import _PREVIEW
+
         layout.enabled = _ACTIVE is None and _PREVIEW is None
-        layout.operator_context = 'INVOKE_DEFAULT'
-        layout.operator('mcenv.import_world',text='Import World · 3D Browser',icon='WORLD')
-        layout.label(text='Java Edition · Direct Anvil import', icon='WORLD')
-        layout.prop(s,'saves')
-        layout.operator('mcenv.scan_worlds',icon='FILE_REFRESH')
-        if s.worlds:
-            layout.template_list('MCENV_UL_worlds','',s,'worlds',s,'selected',rows=3)
-        layout.prop(s,'folder')
-        layout.label(text='World folder overrides the saves list.',icon='INFO')
-        layout.prop(s,'dimension')
-        layout.operator('mcenv.world_spawn',icon='PIVOT_CURSOR')
-        layout.operator('mcenv.world_spawn', text='Center selection on player', icon='OUTLINER_OB_ARMATURE').anchor = 'PLAYER'
-        layout.operator('mcenv.world_spawn', text='Center selection on player respawn').anchor = 'RESPAWN'
-        box = layout.box(); box.label(text='Selection · Minecraft XYZ (inclusive)')
-        for axis in ('x','y','z'):
-            row=box.row(align=True); row.prop(s,'min_'+axis); row.prop(s,'max_'+axis)
-        layout.prop(s,'resources')
-        layout.prop(s,'texture_pack')
-        layout.operator('mcenv.find_world_resources',icon='VIEWZOOM')
-        if not s.resources:
-            layout.label(text='No JAR: magenta cube preview only.',icon='ERROR')
-        layout.label(text='Use the matching local client JAR.',icon='INFO')
-        layout.prop(s,'mode')
-        layout.prop(s,'surface_only')
-        row = layout.row()
-        row.enabled = s.surface_only
-        row.prop(s,'visible_faces_only')
-        if s.surface_only:
-            layout.label(text='One-block shell; open caves and water kept.', icon='INFO')
-            layout.label(text='Set Min Y below cave floors / seabed.')
-        if s.mode == 'TYPES':
-            layout.label(text='Same ID + texture set selects across chunks.', icon='INFO')
-        layout.prop(s,'center')
-        if s.mode == 'BLOCKS':
-            layout.prop(s,'object_limit')
-            layout.label(text='Separate objects; meshes are shared.',icon='INFO')
-        layout.prop(s,'face_limit')
-        layout.prop(s,'environment')
-        layout.operator_context = 'INVOKE_DEFAULT'
-        layout.operator('mcenv.import_world',text='Import numeric selection',icon='IMPORT').direct_selection = True
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+        layout.operator_context = "INVOKE_DEFAULT"
+        layout.operator(
+            "mcenv.import_world", text="Open 3D World Browser", icon="WORLD"
+        )
+        body = panel_body(layout, "mcenv_source", "World Source")
+        if body is not None:
+            body.prop(s, "saves")
+            body.operator(
+                "mcenv.scan_worlds", text="Refresh Worlds", icon="FILE_REFRESH"
+            )
+            if s.worlds:
+                body.template_list(
+                    "MCENV_UL_worlds", "", s, "worlds", s, "selected", rows=4
+                )
+            body.prop(s, "folder", text="Manual World")
+            if s.folder.strip():
+                body.label(text="Manual world overrides the list.", icon="INFO")
+            body.prop(s, "dimension")
+        body = panel_body(layout, "mcenv_resources", "Models & Textures")
+        if body is not None:
+            draw_resource_settings(body, s)
+        body = panel_body(layout, "mcenv_area", "Selection Bounds", True)
+        if body is not None:
+            draw_bounds(body, s)
+            body.separator()
+            body.operator(
+                "mcenv.world_spawn", text="Center on World Spawn", icon="PIVOT_CURSOR"
+            )
+            body.operator(
+                "mcenv.world_spawn", text="Center on Player"
+            ).anchor = "PLAYER"
+            body.operator(
+                "mcenv.world_spawn", text="Center on Respawn"
+            ).anchor = "RESPAWN"
+        body = panel_body(layout, "mcenv_geometry", "Geometry & Limits", True)
+        if body is not None:
+            draw_geometry_settings(body, s)
         layout.separator()
-        layout.operator('mcenv.import_world_obj',icon='FILE_3D')
-        layout.label(text='OBJ cannot recover original block IDs.')
-        box = layout.box(); box.label(text='Native world materials', icon='MATERIAL')
-        box.prop(s, 'material_scope')
-        box.operator('mcenv.apply_world_materials', icon='MATERIAL')
-        box.operator('mcenv.swap_texture_pack', icon='FILE_REFRESH')
-        box.label(text='ZIP / JAR, or paste pack folder above.')
-        box.label(text='Model-changing packs need a new import.')
+        layout.operator(
+            "mcenv.import_world", text="Import Numeric Selection", icon="IMPORT"
+        ).direct_selection = True
+        body = panel_body(
+            layout, "mcenv_native_materials", "Imported World Materials", True
+        )
+        if body is not None:
+            body.prop(s, "material_scope")
+            body.operator("mcenv.apply_world_materials", icon="MATERIAL")
+            body.operator("mcenv.swap_texture_pack", icon="FILE_REFRESH")
+            body.label(text="Changed models require reimport.", icon="INFO")
+        body = panel_body(layout, "mcenv_obj", "External OBJ", True)
+        if body is not None:
+            body.operator("mcenv.import_world_obj", icon="FILE_3D")
+            body.label(text="OBJ does not retain block IDs.", icon="INFO")
         layout.separator()
-        layout.label(text=s.status[:90],icon='INFO')
-        layout.label(text='Close/save Minecraft before importing.')
+        from .ui import status_lines
+
+        status_lines(layout, s.status)
+        layout.label(text="Save and close Minecraft first.", icon="INFO")
 
 
 class MCENV_PT_sidebar_environment(bpy.types.Panel):
-    bl_label = 'Environment'
-    bl_idname = 'MCENV_PT_sidebar_environment'
-    bl_space_type = 'VIEW_3D'
-    bl_region_type = 'UI'
-    bl_category = 'MCenv'
+    bl_label = "Environment"
+    bl_idname = "MCENV_PT_sidebar_environment"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "MCenv"
     bl_order = 1
-    bl_options = {'DEFAULT_CLOSED'}
+    bl_options = {"DEFAULT_CLOSED"}
 
     @classmethod
     def poll(cls, context):
-        return context.scene is not None and not context.scene.get('mcenv_preview_scene')
+        return context.scene is not None and not context.scene.get(
+            "mcenv_preview_scene"
+        )
 
     def draw(self, context):
         from .ui import MCENV_PT_environment
+
         MCENV_PT_environment.draw(self, context)
 
 
-CLASSES = (MCENV_WorldEntry,MCENV_WorldSettings,MCENV_UL_worlds,MCENV_OT_scan_worlds,
-           MCENV_OT_find_world_resources,MCENV_OT_world_spawn,MCENV_OT_import_world,MCENV_OT_import_world_obj,
-           MCENV_OT_apply_world_materials,MCENV_OT_swap_texture_pack,
-           MCENV_PT_sidebar,MCENV_PT_sidebar_environment)
+CLASSES = (
+    MCENV_WorldEntry,
+    MCENV_WorldSettings,
+    MCENV_UL_worlds,
+    MCENV_OT_scan_worlds,
+    MCENV_OT_find_world_resources,
+    MCENV_OT_update_definitions,
+    MCENV_OT_world_spawn,
+    MCENV_OT_import_world,
+    MCENV_OT_import_world_obj,
+    MCENV_OT_apply_world_materials,
+    MCENV_OT_swap_texture_pack,
+    MCENV_PT_sidebar,
+    MCENV_PT_sidebar_environment,
+)
 
 
 def register():

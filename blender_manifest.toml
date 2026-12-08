@@ -10,4 +10,5 @@ license = ["SPDX:GPL-3.0-or-later"]
 tags = ["Lighting", "Animation", "3D View"]
 
 [permissions]
-files = "Read worlds, client assets, OBJ, textures and JSON presets"
+files = "Read saves and assets; write presets and definitions cache"
+network = "Optional user-confirmed version definitions update from GitHub"
