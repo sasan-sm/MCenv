@@ -488,6 +488,9 @@
       "waterlogged": "false",
       "west": "none"
     },
+    "minecraft:brittle_ice": {
+      "age": "0"
+    },
     "minecraft:brown_banner": {
       "rotation": "8"
     },
@@ -1550,6 +1553,16 @@
       "facing": "north",
       "waterlogged": "true"
     },
+    "minecraft:ice_crystal": {
+      "facing": "up",
+      "waterlogged": "false"
+    },
+    "minecraft:icicle": {
+      "attached": "false",
+      "thickness": "tip",
+      "vertical_direction": "up",
+      "waterlogged": "false"
+    },
     "minecraft:infested_deepslate": {
       "axis": "y"
     },
@@ -1585,7 +1598,8 @@
       "orientation": "north_up"
     },
     "minecraft:jukebox": {
-      "has_record": "false"
+      "has_record": "false",
+      "playlist_mode": "false"
     },
     "minecraft:jungle_button": {
       "face": "wall",
@@ -2339,6 +2353,24 @@
       "facing": "up",
       "powered": "false",
       "waterlogged": "false"
+    },
+    "minecraft:packed_ice_brick_slab": {
+      "type": "bottom",
+      "waterlogged": "false"
+    },
+    "minecraft:packed_ice_brick_stairs": {
+      "facing": "north",
+      "half": "bottom",
+      "shape": "straight",
+      "waterlogged": "false"
+    },
+    "minecraft:packed_ice_brick_wall": {
+      "east": "none",
+      "north": "none",
+      "south": "none",
+      "up": "true",
+      "waterlogged": "false",
+      "west": "none"
     },
     "minecraft:pale_hanging_moss": {
       "tip": "true"
@@ -4084,5 +4116,6 @@
   },
   "description": "Vanilla block default property values only; no textures or model geometry.",
   "source": "https://raw.githubusercontent.com/misode/mcmeta/26.3-summary/blocks/data.json",
-  "version": "26.3"
+  "source_26_4": "https://raw.githubusercontent.com/misode/mcmeta/26.4-snapshot-5-summary/blocks/data.json",
+  "version": "26.4-snapshot-5"
 }
