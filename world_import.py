@@ -1252,10 +1252,14 @@ class MCENV_OT_import_world_obj(bpy.types.Operator, ImportHelper):
                 obj["mcenv_import_source"] = "OBJ"
                 for slot in obj.material_slots:
                     mat = slot.material
-                    if self.nearest and mat and mat.use_nodes:
-                        for node in mat.node_tree.nodes:
-                            if node.type == "TEX_IMAGE":
-                                node.interpolation = "Closest"
+                    if mat and mat.use_nodes:
+                        if self.nearest:
+                            for node in mat.node_tree.nodes:
+                                if node.type == "TEX_IMAGE":
+                                    node.interpolation = "Closest"
+                        from .node_layout import layout_material
+
+                        layout_material(mat)
             with open(self.filepath, encoding="utf-8", errors="replace") as handle:
                 header = handle.read(8192)
             exporter = "Mineways" if "mineways" in header.lower() else "Generic OBJ"

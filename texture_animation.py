@@ -55,6 +55,9 @@ def animation_group(scene, data):
         inp.location, wrap.location, out.location = (-600, 0), (-400, 0), (250, 0)
         nodes["Current"].location, nodes["Next"].location = (-150, 100), (-150, -100)
         value.location = (50, -300)
+        from .node_layout import arrange
+
+        arrange(group.nodes, group.links)
     _GROUPS.add(group.name)
     update_group(group, scene)
     return group
@@ -139,6 +142,9 @@ def attach(scene, material, tex, data):
         tex["mcenv_color_result"] = mix.name
         tex["mcenv_alpha_result"] = opacity.name
     material["mcenv_animation_version"] = 200
+    from .node_layout import layout_material
+
+    layout_material(material)
     return color, alpha
 
 

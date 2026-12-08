@@ -597,6 +597,9 @@ def bind(scene, objects):
                     kind != "GRASS_SIDE" or old.get("mcenv_side_version")
                 ):
                     if prepare(old, settings, kind):
+                        from .node_layout import layout_material
+
+                        layout_material(old)
                         counts["slots"] += 1
                     else:
                         counts["unsupported"] += 1
@@ -618,6 +621,9 @@ def bind(scene, objects):
                     bpy.data.materials.remove(mat)
                     counts["unsupported"] += 1
                     continue
+                from .node_layout import layout_material
+
+                layout_material(mat)
                 cache[key] = mat
                 counts["materials"] += 1
             if record is None:

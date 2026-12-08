@@ -111,6 +111,9 @@ def finish(scene, material):
         else:
             node.inputs["Color"].default_value = socket.default_value[:]
         tree.links.new(node.outputs["Color"], socket)
+    from .node_layout import layout_material
+
+    layout_material(material)
 
 
 class MCENV_OT_restore_finish(bpy.types.Operator):

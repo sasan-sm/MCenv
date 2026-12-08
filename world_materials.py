@@ -116,68 +116,10 @@ def tinted_output(owner, nodes, links, output, state, tint, image=None):
 
 
 def layout_material_nodes(mat):
-    """Readable left-to-right DAG layout; no operators or active editor needed.
+    """Shared topology-aware layout, including added tint/finish stages."""
+    from .node_layout import layout_material
 
-    A simple tinted cutout follows texture/tint -> multiply/alpha -> BSDF ->
-    output, matching the requested reference. Complex emission/animation/layer
-    branches receive their own spaced rows and columns.
-    """
-    nodes = list(mat.node_tree.nodes)
-    links = list(mat.node_tree.links)
-    if len(nodes) <= 7 and all(
-        n.type not in ("VECT_MATH", "NEW_GEOMETRY") for n in nodes
-    ):
-        placements = {
-            "TEX_IMAGE": (-1000, 240, 240),
-            "RGB": (-1000, -180, 230),
-            "MIX_RGB": (-660, 180, 190),
-            "MIX": (-660, 400, 200),
-            "MATH": (-660, -170, 190),
-            "GROUP": (-320, 240, 210),
-            "BSDF_PRINCIPLED": (0, 240, 240),
-            "OUTPUT_MATERIAL": (360, 240, 190),
-        }
-        if len({n.type for n in nodes}) == len(nodes):
-            for node in nodes:
-                x, y, width = placements.get(node.type, (-1050, 240, 190))
-                node.location, node.width = (x, y), width
-            return
-    incoming = {n: [] for n in nodes}
-    for link in links:
-        incoming[link.to_node].append(link.from_node)
-    levels = {}
-
-    def level(node, chain=()):
-        if node in levels:
-            return levels[node]
-        if node in chain:
-            return 0
-        levels[node] = max(
-            (level(p, chain + (node,)) + 1 for p in incoming[node]), default=0
-        )
-        return levels[node]
-
-    columns = {}
-    for node in nodes:
-        columns.setdefault(level(node), []).append(node)
-    heights = {
-        "TEX_IMAGE": 360,
-        "RGB": 310,
-        "MIX_RGB": 260,
-        "MATH": 200,
-        "BSDF_PRINCIPLED": 850,
-        "TEX_COORD": 280,
-        "NEW_GEOMETRY": 470,
-        "OUTPUT_MATERIAL": 220,
-    }
-    for column, items in columns.items():
-        y = 280
-        for node in sorted(items, key=lambda n: (n.type == "MATH", n.type, n.name)):
-            node.width = (
-                240 if node.type in ("TEX_IMAGE", "RGB", "BSDF_PRINCIPLED") else 200
-            )
-            node.location = (column * 340, y)
-            y -= heights.get(node.type, 280) + 100
+    layout_material(mat)
 
 
 def composite_layer(nodes, links, base, layer, alpha, name="Grass overlay over dirt"):

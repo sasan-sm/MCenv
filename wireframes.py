@@ -147,6 +147,9 @@ def mask_group(settings):
     color.location = (100, -400)
     mix.location = (320, 0)
     out.location = (570, 0)
+    from .node_layout import arrange
+
+    arrange(group.nodes, group.links)
     settings.group = group
     update(settings, None)
     return group
@@ -216,6 +219,9 @@ def attach(material, group, uv_name):
         else:
             node.inputs["Color"].default_value = socket.default_value[:]
         tree.links.new(node.outputs["Color"], socket)
+    from .node_layout import layout_material
+
+    layout_material(material)
     return bool(targets)
 
 
