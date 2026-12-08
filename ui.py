@@ -24,6 +24,7 @@ def section_fields(p, section):
             "ambient_strength",
             "moon_angle",
             "night_strength",
+            "sky_light_strength",
         ]
     if section == "sky":
         if p.sky_mode == "CUSTOM":
@@ -105,7 +106,7 @@ BIOME_FIELDS = [
     "mangrove_color",
 ]
 SECTIONS = [
-    ("sun", "Sunlight", None),
+    ("sun", "Environment Lighting", None),
     ("sky", "Sky Background", None),
     ("colors", "Scene Colors", None),
     ("cloud", "Clouds", "clouds"),
@@ -173,17 +174,35 @@ def section(layout, p, key, title, toggle=None):
     col = body.column()
     for name in section_fields(p, key):
         target = col.column()
-        if key == "sun" and name != "ambient_strength":
+        if key == "sun" and name not in {"ambient_strength", "sky_light_strength"}:
             target.enabled = p.dimension == "OVERWORLD"
         field(target, p, name)
     if key == "colors":
-        col.label(text="Day")
-        color_grid(col, p, ["day_sky", "day_clouds", "day_sunlight", "day_ambient"])
-        col.separator()
-        col.label(text="Night")
+        overworld = col.column()
+        overworld.enabled = p.dimension == "OVERWORLD"
+        overworld.label(text="Overworld / Day")
         color_grid(
-            col, p, ["night_sky", "night_clouds", "night_stars", "night_ambient"]
+            overworld, p, ["day_sky", "day_clouds", "day_sunlight", "day_ambient"]
         )
+        overworld.separator()
+        overworld.label(text="Overworld / Night")
+        color_grid(
+            overworld, p, ["night_sky", "night_clouds", "night_stars", "night_ambient"]
+        )
+        for dimension, prefix, title in (
+            ("NETHER", "nether", "Nether"),
+            ("END", "end", "End"),
+        ):
+            col.separator()
+            group = col.column()
+            group.enabled = p.dimension == dimension
+            group.label(text=title)
+            # The checkbox restores the biome/pack default; editing the swatch
+            # activates custom color automatically, without a hidden override.
+            row = group.row(align=True)
+            row.prop(p, prefix + "_sky")
+            row.prop(p, prefix + "_sky_override", text="", icon="COLOR")
+            group.prop(p, prefix + "_ambient")
     return body
 
 

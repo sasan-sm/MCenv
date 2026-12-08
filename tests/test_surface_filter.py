@@ -42,6 +42,68 @@ class SurfaceTests(unittest.TestCase):
             {p for p in blocks if e.keeps(p)}, {p for p in blocks if p[1] == 7}
         )
 
+    def test_snow_cover_retains_exactly_one_support_layer(self):
+        for layers in range(1, 8):
+            e = surface.SurfaceEnvelope((0, 0, 0, 4, 6, 4))
+            for x in range(5):
+                for z in range(5):
+                    for y in range(4):
+                        e.observe((x, y, z), state("stone"))
+                    e.observe(
+                        (x, 4, z),
+                        ("minecraft:snow", (("layers", str(layers)),)),
+                        opaque=True,
+                    )
+            e.finalize()
+            self.assertTrue(e.keeps((2, 4, 2)), layers)
+            self.assertTrue(e.keeps((2, 3, 2)), layers)
+            self.assertFalse(e.keeps((2, 2, 2)), layers)
+            self.assertTrue(e.exposes_face((2, 3, 2), (0, 1, 0)), layers)
+
+    def test_snow_at_top_clip_keeps_support(self):
+        e = surface.SurfaceEnvelope((0, 0, 0, 0, 2, 0))
+        e.observe((0, 0, 0), state("stone"))
+        e.observe((0, 1, 0), state("grass_block"))
+        e.observe((0, 2, 0), state("snow"), opaque=True)
+        e.finalize()
+        self.assertTrue(e.keeps((0, 1, 0)))
+        self.assertFalse(e.keeps((0, 0, 0)))
+
+    def test_full_snow_is_still_solid(self):
+        for name, props in (("snow", (("layers", "8"),)), ("snow_block", ())):
+            e = surface.SurfaceEnvelope((0, 0, 0, 2, 4, 2))
+            for x in range(3):
+                for z in range(3):
+                    for y in range(3):
+                        e.observe((x, y, z), state("stone"))
+                    e.observe((x, 3, z), ("minecraft:" + name, props))
+            e.finalize()
+            self.assertTrue(e.keeps((1, 3, 1)))
+            self.assertFalse(e.keeps((1, 2, 1)))
+
+    def test_side_face_next_to_thin_snow_is_not_flood_culled(self):
+        e = surface.SurfaceEnvelope((0, 0, 0, 4, 5, 4))
+        for x in range(5):
+            for z in range(5):
+                for y in range(4 if x >= 2 else 3):
+                    e.observe((x, y, z), state("stone"))
+                e.observe((x, 4 if x >= 2 else 3, z), state("snow"))
+        e.finalize()
+        self.assertTrue(e.keeps((2, 3, 2)))
+        self.assertTrue(e.exposes_face((2, 3, 2), (-1, 0, 0)))
+        self.assertFalse(e.exposes_face((2, 3, 2), (1, 0, 0)))
+
+    def test_snow_on_leaves_does_not_seal_the_canopy(self):
+        blocks = solid_world(top=1)
+        for x in range(2, 7):
+            for z in range(2, 7):
+                blocks[x, 5, z] = "oak_leaves"
+                blocks[x, 6, z] = "snow"
+        e = self.envelope(blocks)
+        self.assertTrue(e.keeps((4, 5, 4)))
+        self.assertTrue(e.keeps((4, 1, 4)))
+        self.assertTrue(e.exposes_face((4, 5, 4), (1, 0, 0)))
+
     def test_sealed_cave_and_its_water_are_removed(self):
         blocks = solid_world()
         for x in range(2, 7):

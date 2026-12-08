@@ -457,6 +457,11 @@ class MCENV_OT_import(bpy.types.Operator, ImportHelper):
                 for k, v in settings.items():
                     if k != "dimension":
                         setattr(p, k, v)
+                # JSON key order is not semantic. Color callbacks enable their
+                # override, so restore explicit saved switches after all colors.
+                for key in ("nether_sky_override", "end_sky_override"):
+                    if key in settings:
+                        setattr(p, key, settings[key])
                 p["_active_dimension"] = p.dimension
             finally:
                 engine._BUSY.discard(ptr)

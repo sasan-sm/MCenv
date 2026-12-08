@@ -31,6 +31,20 @@ def natural_terrain(identifier):
     return name in TERRAIN or name.endswith(("_ore", "_terracotta"))
 
 
+def thin_snow(state):
+    """Java snow layers 1..7 leave open space above their support block.
+
+    Keep full eight-layer snow solid, like snow_block. Missing/invalid layer
+    metadata is conservatively treated as thin, never an occluding cube.
+    """
+    if state[0] != "minecraft:snow":
+        return False
+    try:
+        return int(dict(state[1]).get("layers", "1")) < 8
+    except (ValueError, TypeError):
+        return True
+
+
 class SurfaceEnvelope:
     """Observe selected blocks, finalize, then query retained cells.
 
@@ -61,9 +75,14 @@ class SurfaceEnvelope:
     def observe(self, position, state, fluid=False, opaque=False):
         index = self.index(position)
         if index is not None:
-            natural = natural_terrain(state[0])
-            self.cells[index] = int(not fluid and (opaque or natural))
-            if not fluid:
+            # A thin snow cover is NOT a full-cell barrier. Flooding through
+            # its empty upper portion retains exactly the supporting shell and
+            # leaves neighboring cliff/tree side faces visible. This also
+            # works when snow is at the selection's Max Y boundary.
+            partial = thin_snow(state)
+            natural = natural_terrain(state[0]) and not partial
+            self.cells[index] = int(not fluid and not partial and (opaque or natural))
+            if not fluid and not partial:
                 column = index % self.plane
                 heights = self.floors if natural else self.fallback if opaque else None
                 if heights is not None:

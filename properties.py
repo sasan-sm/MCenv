@@ -310,7 +310,19 @@ def update_rotation(self, context):
     update(self, context)
 
 
-def color(name, value):
+def dimension_sky_update(self, context):
+    # Editing a dimension swatch opts into the override. Existing scenes keep
+    # their biome/pack-specific default until the user actually edits it.
+    self.nether_sky_override = True
+    update(self, context)
+
+
+def end_sky_update(self, context):
+    self.end_sky_override = True
+    update(self, context)
+
+
+def color(name, value, callback=update):
     return FloatVectorProperty(
         name=name,
         subtype="COLOR",
@@ -318,7 +330,7 @@ def color(name, value):
         min=0,
         max=1,
         default=rgb(value),
-        update=update,
+        update=callback,
     )
 
 
@@ -495,6 +507,14 @@ class MCENV_Settings(bpy.types.PropertyGroup):
         min=0,
         soft_max=2,
         precision=3,
+        update=update,
+    )
+    sky_light_strength: FloatProperty(
+        name="Sky Light Strength",
+        description="Additional environment illumination from the current background color or texture; does not brighten the camera sky. Dark Nether colors can require large values. Use Rendered view with Scene World enabled",
+        default=0,
+        min=0,
+        soft_max=100,
         update=update,
     )
     sky_mode: EnumProperty(
@@ -698,6 +718,22 @@ class MCENV_Settings(bpy.types.PropertyGroup):
     night_clouds: color("Clouds", "191925")
     night_stars: color("Stars", "3f3f3f")
     night_ambient: color("Ambient", "0e0e18")
+    nether_sky: color("Sky color", "330808", dimension_sky_update)
+    nether_ambient: color("Ambient", "685454")
+    end_sky: color("Sky color", "281c33", end_sky_update)
+    end_ambient: color("Ambient", "66616f")
+    nether_sky_override: BoolProperty(
+        name="Custom sky",
+        default=False,
+        description="Use the Nether sky swatch instead of the current biome color; editing the swatch enables this automatically",
+        update=update,
+    )
+    end_sky_override: BoolProperty(
+        name="Custom sky",
+        default=False,
+        description="Use the End sky swatch as the texture tint instead of the texture-pack default; editing the swatch enables this automatically",
+        update=update,
+    )
     twilight: BoolProperty(
         name="Twilight",
         description="Blend warm sunrise/sunset colors near the horizon",

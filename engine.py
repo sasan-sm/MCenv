@@ -218,10 +218,14 @@ def biome_sky(p):
 
 def dimension_fog(p):
     if p.dimension == "NETHER":
-        return rgb(NETHER_FOG.get(p.biome, "330808"))
+        return (
+            tuple(p.nether_sky)
+            if p.nether_sky_override
+            else rgb(NETHER_FOG.get(p.biome, "330808"))
+        )
     # End dimension applies 15% of Java's base #a080a0 in display RGB.
     if p.dimension == "END":
-        return rgb("181318")
+        return tuple(p.end_sky) if p.end_sky_override else rgb("181318")
     return biome_sky(p) if p.biome_atmosphere else tuple(p.day_sky)
 
 
@@ -284,7 +288,9 @@ def end_sky_setup(scene):
         # The Bare Bones alternative is already purple and needs only neutral darkening.
         link(t, texture, "Color", tint, 1)
     t.nodes["End sky tint"].inputs[2].default_value = rgba(
-        rgb("281c33" if p.end_texture_set == "MAIN" else "282828")
+        p.end_sky
+        if p.end_sky_override
+        else rgb("281c33" if p.end_texture_set == "MAIN" else "282828")
     )
     t.nodes["End sky texture"].image = assets.bundled_image(
         "environment/"
@@ -336,6 +342,14 @@ def world_setup(scene):
     if not t.nodes.get("Base sky"):
         base = node(t, "ShaderNodeMixRGB", "Base sky")
         base.inputs[0].default_value = 0
+    # Upgrade existing rigs without rebuilding their saved nodes or drivers.
+    if not t.nodes.get("Sky illumination"):
+        sky_light = node(t, "ShaderNodeBackground", "Sky illumination")
+        total = node(t, "ShaderNodeAddShader", "Ambient + sky light")
+        link(t, t.nodes["Base sky"], 0, sky_light, "Color")
+        link(t, t.nodes["Ambient"], 0, total, 0)
+        link(t, sky_light, 0, total, 1)
+        link(t, total, 0, t.nodes["Camera sky / ambient"], 1)
     # Remove obsolete procedural nodes; square stars now live in a directional World layer.
     for legacy in (
         "Stars",
@@ -861,7 +875,7 @@ def clouds_setup(scene, seconds, c):
     o = object_for(scene, "Clouds")
     sig = str(
         (
-            "v3",
+            "v4-no-internal-faces",
             p.cloud_mode,
             p.cloud_size,
             p.cloud_blocks,
@@ -918,7 +932,10 @@ def clouds_setup(scene, seconds, c):
             cell,
             max(0.001, p.cloud_thickness),
             p.cloud_mode == "FLAT" or p.cloud_thickness == 0,
-            cull_internal=p.cloud_mode == "NORMAL",
+            # Faded shells must not stack transparent internal walls. The
+            # occupancy set comes from the final sampled field, so coverage,
+            # seed and custom textures all use the exact same neighbor test.
+            cull_internal=p.cloud_mode != "FLAT",
         )
         o["signature"] = sig
     o.location = (p.cloud_offset + seconds * p.cloud_speed, 0, p.cloud_height)
@@ -1066,9 +1083,12 @@ def sync(scene, render_frame=False):
             mix(p.night_ambient, p.day_ambient, daylight)
         )
         ambient.inputs[1].default_value = p.ambient_strength
+        t.nodes["Sky illumination"].inputs[
+            "Strength"
+        ].default_value = p.sky_light_strength
         if other_dimension:
             ambient.inputs[0].default_value = rgba(
-                rgb("685454" if p.dimension == "NETHER" else "66616f")
+                p.nether_ambient if p.dimension == "NETHER" else p.end_ambient
             )
         t.nodes["Rotation"].inputs["Angle"].default_value = math.radians(
             p.rotation + p.background_rotation
@@ -1137,6 +1157,11 @@ def sync(scene, render_frame=False):
         clouds_setup(scene, sec, mix(p.night_clouds, p.day_clouds, daylight))
         fog_setup(scene, atmosphere if other_dimension else sky)
         update_bound(scene, sec)
+        from .node_layout import layout_world, layout_material
+
+        layout_world(t)
+        for role in ("Ground", "Clouds", "Fog"):
+            layout_material(material(scene, role))
         _ERRORS.pop(ptr, None)
     except Exception as exc:
         _ERRORS[ptr] = str(exc)
@@ -1564,11 +1589,33 @@ def render_end(scene, *args):
 
 
 def migrate_atlas_tags():
-    """One-time compatibility with opted-in texture strips from older blends."""
+    """One-time compatibility for older saved shader graphs and atlas tags.
+
+    Layout changes only MCenv/native/OBJ-imported materials, never arbitrary
+    unbound materials. Topology signatures preserve later manual node edits.
+    """
+    from .node_layout import layout_material
+
+    imported = {
+        slot.material
+        for obj in bpy.data.objects
+        if obj.type == "MESH" and obj.get("mcenv_import_source") == "OBJ"
+        for slot in obj.material_slots
+        if slot.material
+    }
     for mat in bpy.data.materials:
-        if mat.use_nodes and not mat.get("mcenv_has_atlas"):
+        if not mat.use_nodes or mat.library:
+            continue
+        if not mat.get("mcenv_has_atlas"):
             if any(n.get("mcenv_atlas") for n in mat.node_tree.nodes):
                 mat["mcenv_has_atlas"] = True
+        if (
+            mat in imported
+            or mat.get("mcenv_native")
+            or mat.get("mcenv_shader_scene")
+            or mat.get("mcenv_biome_owner")
+        ):
+            layout_material(mat)
 
 
 @persistent
