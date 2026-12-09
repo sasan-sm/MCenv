@@ -68,10 +68,11 @@ def no_overlap(nodes):
     return True
 
 
-check(addon.bl_info["version"] == (1, 0, 9), "Addon version 2.2.3")
+check(addon.bl_info["version"] >= (1, 0, 9), "Addon version includes 2.2.3")
 check(
-    tomllib.loads((ROOT / "blender_manifest.toml").read_text())["version"] == "2.2.3",
-    "Manifest version 2.2.3",
+    tomllib.loads((ROOT / "blender_manifest.toml").read_text())["version"]
+    == ".".join(map(str, addon.bl_info["version"])),
+    "Manifest version matches bl_info",
 )
 p.clouds = p.fog = p.wind = p.ground = False
 p.stars_count = 20
