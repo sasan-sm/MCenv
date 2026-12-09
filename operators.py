@@ -62,7 +62,7 @@ class MCENV_OT_remove(bpy.types.Operator):
                             bpy.data.meshes.remove(data)
                         elif isinstance(data, bpy.types.Light):
                             bpy.data.lights.remove(data)
-                bpy.data.collections.remove(col)
+                bpy.data.collections.remove(col, do_unlink=True)
         # Remove unused rig data only; never purge a user's data or bound material.
         for data in list(bpy.data.materials):
             if (

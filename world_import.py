@@ -793,13 +793,13 @@ class ImportSession:
         if rollback:
             for obj in list(self.collection.objects):
                 bpy.data.objects.remove(obj, do_unlink=True)
-            bpy.data.collections.remove(self.collection)
+            bpy.data.collections.remove(self.collection, do_unlink=True)
             if (
                 self.created_root
                 and not self.root_collection.children
                 and not self.root_collection.objects
             ):
-                bpy.data.collections.remove(self.root_collection)
+                bpy.data.collections.remove(self.root_collection, do_unlink=True)
             for collection, values in (
                 (bpy.data.meshes, self.meshes),
                 (bpy.data.materials, self.materials),
@@ -1301,9 +1301,9 @@ class MCENV_OT_import_world_obj(bpy.types.Operator, ImportHelper):
             for obj in set(bpy.data.objects) - before:
                 bpy.data.objects.remove(obj, do_unlink=True)
             if collection:
-                bpy.data.collections.remove(collection)
+                bpy.data.collections.remove(collection, do_unlink=True)
             if created_root and root and not root.children and not root.objects:
-                bpy.data.collections.remove(root)
+                bpy.data.collections.remove(root, do_unlink=True)
             self.report({"ERROR"}, str(exc))
             return {"CANCELLED"}
 

@@ -594,8 +594,10 @@ with tempfile.TemporaryDirectory(prefix="mcenv_test_") as temp:
     old_strength = scene.world.node_tree.nodes["Ambient"].inputs[1].default_value
     eng.render_begin(scene)
     check(
-        scene.render.use_lock_interface,
-        "Render initialization locks interface for handler safety",
+        scene.render.use_lock_interface == original_lock
+        and eng._RENDERING
+        and scene.as_pointer() in eng._PENDING,
+        "Render initialization guards state without touching scene RNA",
     )
     p.ambient_strength = 3
     check(
@@ -606,7 +608,7 @@ with tempfile.TemporaryDirectory(prefix="mcenv_test_") as temp:
     eng.flush_pending()
     check(
         scene.render.use_lock_interface == original_lock and not eng._RENDERING,
-        "Render completion restores previous interface lock",
+        "Render completion clears the guard on the main thread, no RNA writes",
     )
     check(
         scene.world.node_tree.nodes["Ambient"].inputs[1].default_value == 3,
@@ -615,8 +617,10 @@ with tempfile.TemporaryDirectory(prefix="mcenv_test_") as temp:
     scene.render.use_lock_interface = True
     eng.render_begin(scene)
     eng.render_end(scene)
+    eng.flush_pending()
     check(
-        scene.render.use_lock_interface, "Existing enabled interface lock is retained"
+        scene.render.use_lock_interface and not eng._RENDERING,
+        "Existing enabled interface lock is retained and guard cleared",
     )
     scene.render.use_lock_interface = original_lock
     p.fog = True
@@ -763,6 +767,7 @@ with tempfile.TemporaryDirectory(prefix="mcenv_test_") as temp:
             all((root / ("eevee-animation-%04d.png" % i)).is_file() for i in (1, 2, 3)),
             "Three-frame %s animation with dense fog completes" % engine_label,
         )
+        eng.flush_pending()
         check(
             not eng._RENDERING and scene.render.use_lock_interface == original_lock,
             "Animation render restores interface and handler state",

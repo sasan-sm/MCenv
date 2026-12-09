@@ -1006,6 +1006,9 @@ def sync(scene, render_frame=False):
     if _RENDERING and not render_frame:
         # RNA UI callbacks must not alter meshes/node trees on a render job.
         _PENDING.add(ptr)
+        # Guarantee a main-thread flush once the render job has finished.
+        if not bpy.app.timers.is_registered(flush_pending):
+            bpy.app.timers.register(flush_pending, first_interval=0.1)
         return
     if ptr in _BUSY:
         return
@@ -1557,19 +1560,31 @@ def frame_update(scene, *args):
 
 @persistent
 def render_begin(scene, *args):
+    # Blender fires RENDER_INIT from inside RE_RenderFrame, on the render job
+    # thread, before the render depsgraph is built. Mutating the scene here
+    # (sync(), RNA writes) races with the main thread's UI redraw and crashed
+    # the outliner with an access violation in
+    # TreeDisplayViewLayer::add_layer_collections_recursive. Touch no scene
+    # data on this thread: defer the sync to the main thread via the timer,
+    # which runs it after the job has finished. Property changes are already
+    # synced by their RNA update callbacks, so the render sees current values.
     ptr = scene.as_pointer()
     if ptr in _RENDERING:
         return
     if not hasattr(scene, "mc_env"):
         return
-    sync(scene)  # Protect shader controls even without an environment.
-    _RENDERING[ptr] = bool(scene.render.use_lock_interface)
-    scene.render.use_lock_interface = True
+    _RENDERING[ptr] = True
+    _PENDING.add(ptr)
+    if not bpy.app.timers.is_registered(flush_pending):
+        bpy.app.timers.register(flush_pending, first_interval=0.1)
 
 
 def flush_pending():
-    if _RENDERING or bpy.app.is_job_running("RENDER"):
+    # Main thread only (bpy.app.timers). Wait out the render job, release the
+    # render guards, then apply the deferred syncs on the main thread.
+    if _RENDERING and bpy.app.is_job_running("RENDER"):
         return 0.1
+    _RENDERING.clear()
     pending = set(_PENDING)
     _PENDING.clear()
     for scene in bpy.data.scenes:
@@ -1580,11 +1595,10 @@ def flush_pending():
 
 @persistent
 def render_end(scene, *args):
-    ptr = scene.as_pointer()
-    previous = _RENDERING.pop(ptr, None)
-    if previous is not None:
-        scene.render.use_lock_interface = previous
-    if _PENDING and not bpy.app.timers.is_registered(flush_pending):
+    # RENDER_COMPLETE and RENDER_CANCEL also fire on the render job thread;
+    # keep this handler free of scene and RNA access as well. The timer does
+    # the cleanup on the main thread.
+    if not bpy.app.timers.is_registered(flush_pending):
         bpy.app.timers.register(flush_pending, first_interval=0.1)
 
 
@@ -1651,10 +1665,10 @@ def register():
 
 
 def unregister():
-    for scene in bpy.data.scenes:
-        previous = _RENDERING.get(scene.as_pointer())
-        if previous is not None:
-            scene.render.use_lock_interface = previous
+    # The render handlers no longer force use_lock_interface, so there is no
+    # per-scene lock state to restore; just drop the Python-side guards.
+    _RENDERING.clear()
+    _PENDING.clear()
     for items, func in handler_pairs():
         if func in items:
             items.remove(func)
