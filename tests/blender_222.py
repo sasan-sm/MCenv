@@ -113,8 +113,9 @@ check(
 layout = Layout()
 addon.world_import.MCENV_PT_sidebar.draw(SimpleNamespace(layout=layout), bpy.context)
 check(
-    len([e for e in layout.events if e[0] == "panel"]) == 6,
-    "Sidebar uses six native workflow sections",
+    len([e for e in layout.events if e[0] == "panel"]) == 7
+    and ("panel", "mcenv_import_contents") in layout.events,
+    "Sidebar uses seven native workflow sections including Import Contents",
 )
 check(("prop", "registry_report") in layout.events, "Local definitions are exposed")
 p.enabled = True  # Draw-only; do not allocate an environment rig in this test.
