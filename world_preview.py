@@ -220,6 +220,13 @@ class PreviewSession:
         self.missing_textures = set()
         self.sidebar_attempts = 0
         self.resource_warning = ""
+        self.contour_batch = None
+        self.contour_iterator = None
+        self.contour_key = None
+        self.contents_iterator = None
+        self.contents_key = None
+        self.contents_failed = None
+        self.selection_changed_at = 0.0
 
     @property
     def s(self):
@@ -362,6 +369,11 @@ class PreviewSession:
 
     def start_loading(self):
         self.iterator = None  # Release any suspended partial payload before reload.
+        self.contour_iterator = None
+        self.contour_batch = None
+        self.contour_key = None
+        self.contents_iterator = None
+        self.contents_key = None
         for obj in list(self.objects):
             bpy.data.objects.remove(obj, do_unlink=True)
         for mesh in list(self.meshes):
@@ -610,13 +622,92 @@ class PreviewSession:
             except StopIteration:
                 self.iterator = None
         self.update_box()
+        self.update_selection_details()
         self.area.tag_redraw()
+
+    def update_selection_details(self):
+        from .world_import import selection_signature, selection_items_steps
+        signature = selection_signature(self.s)
+        if signature != self.contents_key:
+            self.contents_key = signature
+            self.contents_iterator = None
+            self.contents_failed = None
+            self.selection_changed_at = time.monotonic()
+            self.s.selection_status = "Waiting for selection..."
+        if time.monotonic() - self.selection_changed_at < 0.20:
+            return  # Debounce handle drags / numeric edits.
+        if (self.contents_iterator is None and self.s.selection_scanned != signature
+                and self.contents_failed != signature):
+            self.contents_iterator = selection_items_steps(self.s, self.reader)
+        if self.contents_iterator is not None:
+            try:
+                until = time.monotonic() + 0.006
+                while time.monotonic() < until:
+                    next(self.contents_iterator)
+            except StopIteration:
+                self.contents_iterator = None
+            except (OSError, ValueError) as exc:
+                self.contents_iterator = None
+                self.s.selection_status = "Contents: " + str(exc)
+                # Do not repeatedly restart a failed scan every frame.
+                self.contents_failed = signature
+                self.s.selection_items.clear()
+        # Build from the real preview surfaces, not a projection onto flat Y.
+        # Wait for chunk loading, then process in small cancellable slices.
+        key = (self.last_bounds, self.loaded, self.faces)
+        if self.iterator is None and key != self.contour_key:
+            self.contour_key = key
+            self.contour_batch = None
+            self.contour_iterator = self.surface_contours()
+        if self.contour_iterator is not None:
+            try:
+                until = time.monotonic() + 0.006
+                while time.monotonic() < until:
+                    next(self.contour_iterator)
+            except StopIteration:
+                self.contour_iterator = None
+
+    def surface_contours(self):
+        from .selection_data import polygon_box_segments, dashed_segment
+        bounds = self.last_bounds
+        corners = [blender_position(bounds[:3], self.origin),
+                   blender_position(tuple(v + 1 for v in bounds[3:]), self.origin)]
+        low = tuple(min(p[i] for p in corners) for i in range(3))
+        high = tuple(max(p[i] for p in corners) for i in range(3))
+        segments, seen, processed = [], set(), 0
+        for obj in self.objects:
+            mesh = obj.data
+            # Preview chunk vertices already use the shared preview origin.
+            for polygon in mesh.polygons:
+                points = [tuple(mesh.vertices[i].co) for i in polygon.vertices]
+                # Reject interior faces before the more expensive plane tests.
+                if any(min(p[i] for p in points) <= low[i] + 1e-6
+                       or max(p[i] for p in points) >= high[i] - 1e-6 for i in range(3)):
+                    for a, b in polygon_box_segments(points, low, high):
+                        key = tuple(sorted((a, b)))
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                        # Tiny outward normal bias avoids z-fighting while
+                        # depth testing still hides contours behind terrain.
+                        normal = polygon.normal
+                        for start, end in dashed_segment(a, b):
+                            segments.extend(tuple(p[i] + normal[i] * 0.012 for i in range(3))
+                                            for p in (start, end))
+                processed += 1
+                if processed % 128 == 0:
+                    yield
+        if segments and self.box_shader:
+            self.contour_batch = batch_for_shader(self.box_shader, "LINES", {"pos": segments})
 
     def update_box(self):
         bounds = tuple(getattr(self.s, k) for k in _BOUND_KEYS)
         if bounds == self.last_bounds:
             return
         self.last_bounds = bounds
+        self.contour_iterator = None
+        self.contour_batch = None
+        self.contour_key = None
         a, b = bounds[:3], tuple(n + 1 for n in bounds[3:])
         center = [(a[i] + b[i]) / 2 for i in range(3)]
         self.handles = []
@@ -697,6 +788,11 @@ class PreviewSession:
                 self.box_fill_batch.draw(self.box_shader)
             self.box_shader.uniform_float("color", (1, 0.55, 0.06, 1))
             self.box_batch.draw(self.box_shader)
+            if self.contour_batch:
+                gpu.state.depth_test_set("LESS_EQUAL")
+                gpu.state.line_width_set(3.0)
+                self.box_shader.uniform_float("color", (1.0, 0.92, 0.72, 1.0))
+                self.contour_batch.draw(self.box_shader)
         finally:
             gpu.state.depth_test_set(old_depth)
             gpu.state.depth_mask_set(old_mask)
@@ -830,6 +926,9 @@ class PreviewSession:
         global _PREVIEW
         self.closed = True
         self.iterator = None
+        self.contour_iterator = None
+        self.contents_iterator = None
+        self.contour_batch = None
         # A running callback returns None itself; unregister only outside it.
         if self.pump_callback and bpy.app.timers.is_registered(self.pump_callback):
             bpy.app.timers.unregister(self.pump_callback)
@@ -1089,6 +1188,7 @@ class MCENV_PT_world_preview(bpy.types.Panel):
             draw_bounds,
             draw_resource_settings,
             draw_geometry_settings,
+            draw_selection_items,
         )
         from .ui import status_lines
 
@@ -1116,6 +1216,7 @@ class MCENV_PT_world_preview(bpy.types.Panel):
         body = panel_body(layout, "mcenv_preview_geometry", "Geometry & Limits")
         if body is not None:
             draw_geometry_settings(body, s)
+        draw_selection_items(layout, s)
         layout.separator()
         action_button(layout, "IMPORT", "Import Selection", "IMPORT")
         action_button(layout, "CANCEL", "Cancel Preview", "CANCEL")

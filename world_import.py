@@ -42,6 +42,7 @@ from .world_models import (
 )
 
 _ACTIVE = None
+_CONTENTS_TIMER = None
 
 
 class MCENV_WorldEntry(bpy.types.PropertyGroup):
@@ -50,7 +51,167 @@ class MCENV_WorldEntry(bpy.types.PropertyGroup):
     error: StringProperty()
 
 
+def selection_source(s):
+    try:
+        path = str(selected_path(s))
+    except WorldError:
+        path = ""
+    return json.dumps([path, s.dimension])
+
+
+def selection_signature(s):
+    from .selection_data import BOUND_KEYS
+    return json.dumps([selection_source(s), [getattr(s, k) for k in BOUND_KEYS]])
+
+
+def excluded_ids(s):
+    if s.selection_source != selection_source(s):
+        return set()
+    try:
+        return set(json.loads(s.selection_excluded))
+    except (ValueError, TypeError):
+        return set()
+
+
+def selection_toggle(item, context):
+    # id_data is the SOURCE scene even when edited in the temporary window.
+    s = item.id_data.mcenv_world
+    excluded = excluded_ids(s)
+    if item.include:
+        excluded.discard(item.block_id)
+    else:
+        excluded.add(item.block_id)
+    s.selection_excluded = json.dumps(sorted(excluded))
+
+
+def selection_items_steps(s, reader):
+    """Read exact inclusive XYZ bounds, never the approximate preview meshes."""
+    from .selection_data import BOUND_KEYS, component_ids
+    signature = selection_signature(s)
+    source = selection_source(s)
+    bounds = tuple(getattr(s, k) for k in BOUND_KEYS)
+    spans = [bounds[i + 3] - bounds[i] + 1 for i in range(3)]
+    if min(spans) <= 0 or spans[0] * spans[1] * spans[2] > 4000000:
+        raise WorldError("Selection must contain 1 to 4 million cells")
+    if (bounds[3] // 16 - bounds[0] // 16 + 1) * (bounds[5] // 16 - bounds[2] // 16 + 1) > 4096:
+        raise WorldError("Selection crosses more than 4096 chunks")
+    counts, processed = {}, 0
+    s.selection_status = "Scanning selected volume..."
+    for cz in range(bounds[2] // 16, bounds[5] // 16 + 1):
+        for cx in range(bounds[0] // 16, bounds[3] // 16 + 1):
+            for pos, state in reader.blocks(cx, cz, bounds):
+                for identifier in component_ids(state):
+                    counts[identifier] = counts.get(identifier, 0) + 1
+                processed += 1
+                if processed % 256 == 0:
+                    yield
+            yield
+    if signature != selection_signature(s):
+        return
+    excluded = excluded_ids(s)
+    s.selection_source = source
+    s.selection_excluded = json.dumps(sorted(excluded))
+    s.selection_items.clear()
+    for identifier, count in sorted(counts.items()):
+        item = s.selection_items.add()
+        item.block_id, item.count = identifier, count
+        item.name = identifier
+        item.include = identifier not in excluded
+    s.selection_scanned = signature
+    s.selection_status = "%d block types in selection" % len(counts)
+
+
+class MCENV_SelectionItem(bpy.types.PropertyGroup):
+    block_id: StringProperty()
+    count: IntProperty(default=0)
+    include: BoolProperty(name="Import", default=True, update=selection_toggle)
+
+
+class MCENV_UL_selection_items(bpy.types.UIList):
+    def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
+        row = layout.row(align=True)
+        row.prop(item, "include", text="")
+        row.label(text=item.block_id, translate=False)
+        row.label(text=format(item.count, ","))
+
+    def filter_items(self, context, data, propname):
+        items = getattr(data, propname)
+        flags = bpy.types.UI_UL_list.filter_items_by_name(
+            self.filter_name, self.bitflag_filter_item, items, "block_id"
+        ) if self.filter_name else []
+        return flags, []
+
+
+class MCENV_OT_selection_items(bpy.types.Operator):
+    bl_idname = "mcenv.selection_items"
+    bl_label = "Update Import Contents"
+    action: EnumProperty(items=[("SCAN", "Refresh", ""), ("ALL", "All", ""), ("NONE", "None", "")])
+
+    def execute(self, context):
+        global _CONTENTS_TIMER
+        from .world_preview import settings, _PREVIEW
+        s = settings(context)
+        if self.action != "SCAN":
+            for item in s.selection_items:
+                item.include = self.action == "ALL"
+            return {"FINISHED"}
+        if _PREVIEW:
+            s.selection_scanned = ""
+            _PREVIEW.contents_key = None
+            _PREVIEW.contents_failed = None
+            return {"FINISHED"}
+        if getattr(self.__class__, "_busy", False):
+            return {"CANCELLED"}
+        try:
+            reader = WorldReader(selected_path(s), s.dimension)
+            iterator = selection_items_steps(s, reader)
+            signature = selection_signature(s)
+        except (OSError, ValueError, WorldError) as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+        self.__class__._busy = True
+
+        def pump():
+            try:
+                if signature != selection_signature(s):
+                    s.selection_status = "Selection changed; refresh contents."
+                    self.__class__._busy = False
+                    return None
+                until = time.monotonic() + 0.010
+                while time.monotonic() < until:
+                    next(iterator)
+            except StopIteration:
+                self.__class__._busy = False
+                return None
+            except Exception as exc:
+                s.selection_status = "Contents scan failed: " + str(exc)
+                self.__class__._busy = False
+                return None
+            for window in bpy.context.window_manager.windows:
+                for area in window.screen.areas:
+                    if area.type == "VIEW_3D":
+                        area.tag_redraw()
+            return 0.03
+
+        if bpy.app.background:
+            try:
+                for _ in iterator:
+                    pass
+            finally:
+                self.__class__._busy = False
+        else:
+            _CONTENTS_TIMER = pump
+            bpy.app.timers.register(pump)
+        return {"FINISHED"}
+
+
 class MCENV_WorldSettings(bpy.types.PropertyGroup):
+    selection_items: CollectionProperty(type=MCENV_SelectionItem)
+    selection_index: IntProperty(default=0)
+    selection_source: StringProperty(options={"HIDDEN"})
+    selection_scanned: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+    selection_excluded: StringProperty(default="[]", options={"HIDDEN"})
+    selection_status: StringProperty(default="Open the 3D preview or refresh to scan the selected volume.")
     saves: StringProperty(
         name="World location",
         subtype="DIR_PATH",
@@ -534,6 +695,7 @@ class ImportSession:
         self.origin = self.bounds[:3] if s.center else (0, 0, 0)
         self.mode, self.dimension = s.mode, s.dimension
         self.environment = s.environment
+        self.excluded = excluded_ids(s)
         self.surface_only = s.surface_only
         self.visible_faces_only = s.surface_only and s.visible_faces_only
         self.surface = None
@@ -579,7 +741,8 @@ class ImportSession:
             and not self.surface.keeps(p)
         ):
             return AIR
-        return self.reader.block(*p)
+        from .selection_data import filtered_state
+        return filtered_state(self.reader.block(*p), self.excluded)
 
     def visible_surfaces(self, pos, state):
         surfaces = self.resources.surfaces(
@@ -589,6 +752,8 @@ class ImportSession:
             position=pos,
         )
         for component, face in surfaces:
+            if component[0] in self.excluded:
+                continue
             if self.visible_faces_only and self.surface is not None:
                 direction = face[3]
                 if not direction:
@@ -605,6 +770,14 @@ class ImportSession:
                         ),
                         None,
                     )
+                # cullface is a neighbor hint, NOT proof that this face lies
+                # on the cell boundary (paths/farmland have inset top faces).
+                if direction:
+                    offset = DIRECTIONS[direction]
+                    axis = next(i for i, value in enumerate(offset) if value)
+                    boundary = 1.0 if offset[axis] > 0 else 0.0
+                    if not all(abs(p[axis] - boundary) < 1e-6 for p in face[0]):
+                        direction = None
                 if direction and not self.surface.exposes_face(
                     pos, DIRECTIONS[direction]
                 ):
@@ -677,7 +850,11 @@ class ImportSession:
             scanned = 0
             for cx, cz in self.coords:
                 for pos, state in self.reader.blocks(cx, cz, self.bounds):
+                    from .selection_data import filtered_state
+                    state = filtered_state(state, self.excluded)
                     fluid = self.resources.fluid_kind(state)
+                    if "minecraft:water" in self.excluded and state[0] not in self.excluded:
+                        fluid = ""
                     self.surface.observe(
                         pos,
                         state,
@@ -685,6 +862,12 @@ class ImportSession:
                         opaque=not fluid
                         and not natural_terrain(state[0])
                         and self.resources.opaque(state),
+                        # Terrain identity does not imply a full cube. Flood
+                        # the empty strip above paths/farmland and partial
+                        # models so neighboring grass sides are not deleted.
+                        partial=natural_terrain(state[0])
+                        and not self.resources.full_cell(state)
+                        and state[0] not in self.resources.missing,
                     )
                     scanned += 1
                     if scanned % 128 == 0:
@@ -697,6 +880,13 @@ class ImportSession:
         for cx, cz in self.coords:
             records = []
             for pos, state in self.reader.blocks(cx, cz, self.bounds):
+                from .selection_data import filtered_state
+                state = filtered_state(state, self.excluded)
+                if state == AIR:
+                    self.skipped_blocks += 1
+                    if self.skipped_blocks % 128 == 0:
+                        yield
+                    continue
                 if self.surface is not None and not self.surface.keeps(pos):
                     self.skipped_blocks += 1
                     if self.skipped_blocks % 128 == 0:
@@ -1341,6 +1531,31 @@ def draw_bounds(layout, s):
         row.prop(s, "max_" + axis, text="Max")
 
 
+def draw_selection_items(layout, s):
+    body = panel_body(layout, "mcenv_import_contents", "Import Contents")
+    if body is None:
+        return
+    stale = s.selection_scanned != selection_signature(s)
+    body.label(text="Block types inside the selected XYZ box", icon="CUBE")
+    row = body.row(align=True)
+    row.operator("mcenv.selection_items", text="Refresh", icon="FILE_REFRESH").action = "SCAN"
+    if stale:
+        body.label(text="Updating / selection changed...", icon="TIME")
+        from .ui import status_lines
+        status_lines(body, s.selection_status)
+        return  # Never show rows from an old region as if they were current.
+    row.operator("mcenv.selection_items", text="All").action = "ALL"
+    row.operator("mcenv.selection_items", text="None").action = "NONE"
+    if s.selection_items:
+        body.template_list("MCENV_UL_selection_items", "contents", s, "selection_items",
+                           s, "selection_index", rows=7)
+        selected = sum(item.include for item in s.selection_items)
+        body.label(text="%d / %d types enabled" % (selected, len(s.selection_items)))
+    else:
+        body.label(text="No blocks in this volume.", icon="INFO")
+    body.label(text="Counts include underground blocks; Surface Only still applies.")
+
+
 def draw_geometry_settings(layout, s):
     layout.prop(s, "mode")
     layout.prop(s, "surface_only", text="Surface Only")
@@ -1415,6 +1630,7 @@ class MCENV_PT_sidebar(bpy.types.Panel):
         body = panel_body(layout, "mcenv_geometry", "Geometry & Limits", True)
         if body is not None:
             draw_geometry_settings(body, s)
+        draw_selection_items(layout, s)
         layout.separator()
         layout.operator(
             "mcenv.import_world", text="Import Numeric Selection", icon="IMPORT"
@@ -1461,7 +1677,10 @@ class MCENV_PT_sidebar_environment(bpy.types.Panel):
 
 CLASSES = (
     MCENV_WorldEntry,
+    MCENV_SelectionItem,
     MCENV_WorldSettings,
+    MCENV_UL_selection_items,
+    MCENV_OT_selection_items,
     MCENV_UL_worlds,
     MCENV_OT_scan_worlds,
     MCENV_OT_find_world_resources,
@@ -1483,7 +1702,11 @@ def register():
 
 
 def unregister():
-    global _ACTIVE
+    global _ACTIVE, _CONTENTS_TIMER
+    if _CONTENTS_TIMER and bpy.app.timers.is_registered(_CONTENTS_TIMER):
+        bpy.app.timers.unregister(_CONTENTS_TIMER)
+    _CONTENTS_TIMER = None
+    MCENV_OT_selection_items._busy = False
     if _ACTIVE:
         _ACTIVE.cancel(bpy.context)
     del bpy.types.Scene.mcenv_world
