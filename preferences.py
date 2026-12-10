@@ -99,9 +99,11 @@ class MCENV_Preferences(bpy.types.AddonPreferences):
     bl_idname = MODULE
 
     def draw(self, context):
-        from . import bl_info
+        # Blender's extension loader owns/removes bl_info. Never import it
+        # from a draw callback: that aborts the entire Preferences panel.
+        from . import VERSION
 
-        version = ".".join(str(part) for part in bl_info["version"])
+        version = ".".join(str(part) for part in VERSION)
         self.layout.label(text="MCenv " + version + " · 3D View > N > MCenv")
         self.layout.label(
             text="Time and Rotation: right-click > Add to Quick Favorites."
