@@ -72,14 +72,14 @@ class SurfaceEnvelope:
             return None
         return y * self.plane + z * self.nx + x
 
-    def observe(self, position, state, fluid=False, opaque=False):
+    def observe(self, position, state, fluid=False, opaque=False, partial=False):
         index = self.index(position)
         if index is not None:
             # A thin snow cover is NOT a full-cell barrier. Flooding through
             # its empty upper portion retains exactly the supporting shell and
             # leaves neighboring cliff/tree side faces visible. This also
             # works when snow is at the selection's Max Y boundary.
-            partial = thin_snow(state)
+            partial = partial or thin_snow(state)
             natural = natural_terrain(state[0]) and not partial
             self.cells[index] = int(not fluid and not partial and (opaque or natural))
             if not fluid and not partial:

@@ -237,6 +237,7 @@ class Resources:
         self.variant_groups_cache = {}
         self.static_faces_cache = {}
         self.opacity_cache = {}
+        self.full_cell_cache = {}
         self.fluid_cache = {}
         self.missing = set()
         self.warnings = set()
@@ -685,6 +686,21 @@ class Resources:
         return any(token in name for token in ("glass", "ice")) and self.properties(
             state
         ) == self.properties(neighbor)
+
+    def full_cell(self, state):
+        """Geometric occupancy, independent of opacity (e.g. packed ice).
+
+        Use face coordinates rather than cull hints: resource packs can omit
+        cullface even on a cube. Missing models remain conservative upstream.
+        """
+        if state not in self.full_cell_cache:
+            faces = self.faces(state)
+            polygons = [{tuple(round(v, 6) for v in p) for p in face[0]} for face in faces]
+            cube = [set(vertices) for vertices in FACE_VERTICES.values()]
+            self.full_cell_cache[state] = bool(polygons) and all(
+                boundary in polygons for boundary in cube
+            ) and all(polygon in cube for polygon in polygons)
+        return self.full_cell_cache[state]
 
     def opaque(self, state):
         if state not in self.opacity_cache:
