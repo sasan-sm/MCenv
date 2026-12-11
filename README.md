@@ -2,8 +2,6 @@
 
 # 🟩 MCenv 1.0.0
 
-<img src="docs/images/Preview.png" alt="MCenv environment rendered in Blender — sun, moon, square stars, block clouds and fog" width="900">
-
 <br><br>
 
 <img src="https://img.shields.io/badge/Blender-4.2%2B-orange?style=for-the-badge&logo=blender&logoColor=white" alt="Blender 4.2+">
@@ -17,6 +15,8 @@ A **Minecraft-inspired environment add-on** for **Blender 4.2+**
 🌞 Sun • 🌙 Moon Phases • ⭐ Square Stars • ☁️ Block Clouds • 🌫️ Fog & Wind — all in one panel.
 
 <br>
+
+<img src="docs/images/Preview.jpg" alt="MCenv environment rendered in Blender — sun, moon, square stars, block clouds and fog" width="900">
 
 ### 👉 Open **Properties ▸ World ▸ MCenv ▸ Create Environment**
 
